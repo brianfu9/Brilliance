@@ -706,6 +706,7 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | with the CPU tail: watchdog events before the tail switches itself off | 3 | whole number above 0 | developer | `core/runtime/cputail.cpp:439` |
 | `RADIANCE_CPU_TAIL_TEST_STALL` | with the CPU tail: stalls rank 0's workers 2.5 s once at this layer, to prove the watchdog path (tests only) | off | layer number | developer | `core/runtime/cputail.cpp:434` |
 | `RADIANCE_CPU_TAIL_TEST_STALL_AFTER` | with `RADIANCE_CPU_TAIL_TEST_STALL`: the jobs before the stall | 20000 | whole number | developer | `core/runtime/cputail.cpp:435` |
+| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:6520` |
 
 ### Calibration (for converting models)
 

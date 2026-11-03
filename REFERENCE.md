@@ -340,6 +340,8 @@ on Windows.
 | `prefill-span-first` | a model (or `defaults:`) | off (default) \| on -- whether a lone prefill may span from its first token; on: the first interval rides the span (its rows read QSA's selection, the same keys as the dense pass below the exactness bound, summed in another order) | off | off \| on | operator | `core/config.cpp:252` |
 | `prefill-span-min` | a model (or `defaults:`) | the shortest prompt, in tokens, a prefill spans for: auto (default) is 8 intervals where routed experts are read from host memory and 0 elsewhere; 0 spans every lone prefill | auto | whole number | operator | `core/config.cpp:256` |
 | `prefill-tail-snapshot` | a model (or `defaults:`) | on (default): a prompt's last chunk ends where the next turn's linear-state snapshot goes (prefix resume nearest), leaving its last tokens a step of their own (a lone spanned prefill on a model that snapshots inside a step takes it inside the chunk, no step more); off: the last chunk runs to the prompt's end, one step fewer, and a next turn resumes up to an interval earlier | on | a mode | operator | `core/config.cpp:245` |
+| `admit-kv-reserve` | a model (or `defaults:`) | hold a new request until its whole prompt plus N tokens of output reserve fit beside every runner's remaining prompt and reserve; 0 is off | 0 (off) | whole number | operator | `core/config.cpp:91` |
+| `admit-backfill-ms` | a model (or `defaults:`) | how long smaller requests may pass a request held by `admit-kv-reserve` before the queue drains for it; 0 lets nothing pass | 0 | whole number (ms) | operator | `core/config.cpp:92` |
 
 ### Prefix cache and state checkpoints
 

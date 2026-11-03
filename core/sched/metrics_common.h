@@ -22,6 +22,8 @@ struct SchedMetricsCommon {
     /* --preempt-wait-ms fallback: waits that ended by evicting cache blocks and forcing a running
      * victim, not just by the pool freeing itself. */
     int64_t preempt_forced = 0;
+    /* --admit-kv-reserve: requests admission held at least once for KV room. */
+    int64_t admit_kv_held = 0;
     /* --sched-policy throughput, as of the last step: waiting requests aged (past
      * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
      * request has waited (its arrival or its last preemption), in ms. */

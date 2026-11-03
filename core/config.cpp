@@ -731,6 +731,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
+        opt_int_z("--admit-kv-reserve", "N",
+                "admit a new request only when the KV pool holds its whole\n"
+                "prompt and every running sequence's, each plus N tokens of\n"
+                "output; it waits in the queue until then. 0 (default) admits\n"
+                "on the next chunk and preempts when the pool runs out",
+                &Config::admit_kv_reserve, 0, INT64_MAX, "off"),
+        opt_int_z("--admit-backfill-ms", "N",
+                "how long smaller requests may be admitted past one\n"
+                "--admit-kv-reserve holds; after that nothing passes it.\n"
+                "0 (default) never",
+                &Config::admit_backfill_ms, 0, INT64_MAX, "off"),
         opt_custom("--sched-policy", "MODE",
                 "latency (default): waiting requests are admitted in arrival\n"
                 "order; throughput: the one with the least prefill left after\n"

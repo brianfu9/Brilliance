@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { KeyRound, LayoutDashboard, Moon, Sun } from "lucide-react"
 import { Logo } from "@/components/logo"
+import { PauseBanner, PauseMenu } from "@/components/pause"
 import { StateDot, stateOf } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -100,9 +101,11 @@ export default function App() {
               <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
                 {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
               </ToggleGroup>
+              {f && !scope.refused && <PauseMenu paused={!!f.paused} />}
               <Button variant="ghost" size="icon-sm" aria-label="Switch theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
             </div>
           </header>
+          {f?.paused && <PauseBanner until={f.paused.until} />}
           <main className="min-w-0">
             {shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} models={models} local={!scope.refused} />
               : scope.refused ? (

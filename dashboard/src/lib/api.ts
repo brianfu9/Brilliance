@@ -9,10 +9,8 @@ export const splitModel = (id: string): { base: string; adapter: string | null }
   return i < 0 ? { base: id, adapter: null } : { base: id.slice(0, i), adapter: id.slice(i + 1) }
 }
 export interface LoRAStat { name: string; requests: number; prompt_tokens: number; output_tokens: number; running: number }
-export interface FinishedRequest {
-  id: string; prompt: number; out: number; ctx: number
-  ttft: number | null; pf: number | null; tps: number | null; at: number; lora?: string
-}
+/** A finished request as /history sends it (Server::record; activity/records.ts reads it). */
+export type FinishedRequest = Record<string, unknown>
 export interface HistoryBody<Live> {
   keep_s: number
   t: number[]
@@ -81,7 +79,8 @@ export interface Stats {
   kv_bytes_used?: number; kv_bytes_total?: number
   // The pool in tokens: held now, what it holds at present, and the most it could hold if every block
   // of its carve (VRAM lent to the experts included) were the cache's.
-  kv_tokens_used?: number; kv_tokens_total?: number; kv_tokens_max?: number
+  kv_tokens_used?: number; kv_tokens_total?: number; kv_tokens_max?: number; kv_tokens_cached?: number; now_ms: number
+  queue?: { kv_reserve: number; backfill_ms: number }
   // The step running now (0 prefill, 1 decode, 2 mixed; -1 none) and its age in seconds.
   step_open_phase?: number; step_open_s?: number
   prefix_hit_rate?: number; prefill_tps?: number; decode_tps?: number

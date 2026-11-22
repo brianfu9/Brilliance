@@ -2745,6 +2745,488 @@ TEST(a_held_request_lets_smaller_ones_pass_only_for_the_backfill_window) {
     CHECK_EQ(f.sch.metrics().preemptions, 0);
 }
 
+/* ================================================================== the claimant policy */
+/* --admit-claimant: pure capacity line-jump + SPT + jumper reclaim. The frontmost big waiter held
+ * past --admit-backfill-ms is asked first, ungated. Fillers behind it are walked by (priority DESC,
+ * gated KV footprint ASC, arrival ASC) and admitted only when:
+ *   G_c < G_h  and  G_h <= cap - (sumAll + G_c) + minPre
+ * where minPre is taken over pre-claim runners (jumped_claim_id != h.id). If decode growth of
+ * labelled jumpers delays h past a pre-claim finish, claim_reclaim_jumpers() preempts those
+ * jumpers newest-first at the top of step() so h starts immediately in the same step. */
+
+/* Exact capacity line-jump example: pool = 100 blocks (1600 tok), reserve = 64 (4 blocks).
+ * Running: A = 30 blocks (415 + 64), B = 40 blocks (575 + 64) -> sum = 70, buffer F = 30,
+ * minPre = 30. Held claimant H = 35 blocks (496 + 64 > F = 30). Tiny J = 5 blocks (16 + 64):
+ * 35 <= 100 - (70 + 5) + 30 = 55 -> J skips the line immediately. When A finishes, H fits right
+ * away with zero preemptions. */
+TEST(claimant_capacity_allows_small_jumper_when_buffer_plus_min_running_fits) {
+    Fixture f;
+    f.build(/*blocks=*/100, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(415, 64, /*priority=*/5);   /* 30 blocks */
+    const uint64_t b = f.submit(575, 64, /*priority=*/5);   /* 40 blocks */
+    for (int i = 0; i < 40 && (f.sch.find(a)->n_computed < 415 || f.sch.find(b)->n_computed < 575); ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t h = f.submit(496, 64);                   /* 35 blocks: held beside 30 + 40 */
+    CHECK(f.sch.step() != nullptr);                         /* H held here: held_us stamped */
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);                         /* H becomes claimant */
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+
+    const uint64_t j = f.submit(16, 64);                    /* 5 blocks: passes capacity gate */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK((int)f.sch.find(j)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().claimant_gate_blocked, 0);
+
+    for (int i = 0; i < 400 && (f.sch.find(a)->state != ReqState::Finished ||
+                                f.sch.find(b)->state != ReqState::Finished ||
+                                f.sch.find(h)->state != ReqState::Finished ||
+                                f.sch.find(j)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(j)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* Multiple tiny jumpers run concurrently because jumped_claim_id excludes jumpers from minPre
+ * (while keeping them in sumAll): with running 30 + 40 and held 35, two 5-block jumpers both
+ * satisfy 35 <= 100 - (70 + 5 + 5) + 30 = 50. */
+TEST(claimant_capacity_allows_multiple_jumpers_against_preclaim_min) {
+    Fixture f;
+    f.build(/*blocks=*/100, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(415, 64, /*priority=*/5);   /* 30 blocks */
+    const uint64_t b = f.submit(575, 64, /*priority=*/5);   /* 40 blocks */
+    for (int i = 0; i < 40 && (f.sch.find(a)->n_computed < 415 || f.sch.find(b)->n_computed < 575); ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t h = f.submit(496, 64);                   /* 35 blocks */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);                         /* H becomes claimant */
+    f.commit_plain();
+
+    const uint64_t j1 = f.submit(16, 64);                   /* 5 blocks */
+    CHECK(f.sch.step() != nullptr);                         /* j1 admitted in step 1 */
+    f.commit_plain();
+    CHECK((int)f.sch.find(j1)->state != (int)ReqState::Waiting);
+
+    const uint64_t j2 = f.submit(16, 64);                   /* 5 blocks: arrives while j1 runs */
+    CHECK(f.sch.step() != nullptr);                         /* j2 also admitted (minPre still 30) */
+    f.commit_plain();
+    CHECK((int)f.sch.find(j2)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().claimant_gate_blocked, 0);
+
+    for (int i = 0; i < 400 && (f.sch.find(h)->state != ReqState::Finished ||
+                                f.sch.find(j2)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* Capacity gate refuses a filler that breaks worst-case fit (100 - (70 + 26) + 30 = 34 < 35)
+ * and refuses a peer-sized or larger filler (Gc >= Gh). */
+TEST(claimant_capacity_refuses_too_large_and_peer_fillers) {
+    Fixture f;
+    f.build(/*blocks=*/100, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(415, 64, /*priority=*/5);   /* 30 blocks */
+    const uint64_t b = f.submit(575, 64, /*priority=*/5);   /* 40 blocks */
+    for (int i = 0; i < 40 && (f.sch.find(a)->n_computed < 415 || f.sch.find(b)->n_computed < 575); ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t h = f.submit(496, 64);                   /* 35 blocks */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    const uint64_t too_big = f.submit(352, 64);             /* 26 blocks: fits beside 70, fails gate (34 < 35) */
+    const uint64_t peer    = f.submit(496, 64);             /* 35 blocks: Gc >= Gh */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(too_big)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(peer)->state, (int)ReqState::Waiting);
+    CHECK(f.sch.metrics().claimant_gate_blocked >= 2);
+
+    /* Once A finishes, H is admitted first at the head of the walk before too_big/peer. */
+    for (int i = 0; i < 80 && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK((int)f.sch.find(h)->state != (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* B2 regression: a small-prompt jumper that decodes heavily can grow its own and sibling runners'
+ * gate_blocks past the slack, so when the pre-claim runner finishes H does not fit beside B + J.
+ * claim_reclaim_jumpers() preempts J at the top of step() and admits H in the very same step. */
+TEST(claimant_capacity_reclaims_jumpers_when_decode_growth_delays_claimant) {
+    Fixture f;
+    f.build(/*blocks=*/100, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(415, 60, /*priority=*/5);   /* ~30 blocks; finishes after 60 decode tok */
+    const uint64_t b = f.submit(656, 300, /*priority=*/5);  /* 45 blocks; long decode */
+    for (int i = 0; i < 40 && (f.sch.find(a)->n_computed < 415 || f.sch.find(b)->n_computed < 656); ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t h = f.submit(560, 64);                   /* 39 blocks: held beside ~30 + 45 = 75 */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);                         /* H becomes claimant */
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+
+    /* Jumper J: 160 + 64 = 14 blocks. Passes with ~2 blocks slack: 100 - (75 + 14) + 30 = 41 >= 39.
+     * Both B and J have max_tokens = 300, so while A finishes its remaining ~58 output tokens each
+     * grows by ~4 blocks -> after A ends, B (~49) + J (~18) + H (39) = 106 > 100, while B + H
+     * (88 <= 100) fits! */
+    const uint64_t j = f.submit(160, 300);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK((int)f.sch.find(j)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+
+    /* Run until A finishes; on the step after A finishes, H reclaims J and starts at once. */
+    for (int i = 0; i < 80 && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(f.sch.step() != nullptr);
+    CHECK((int)f.sch.find(h)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(j)->state, (int)ReqState::Preempted);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 1);
+    f.commit_plain();
+
+    for (int i = 0; i < 800 && (f.sch.find(b)->state != ReqState::Finished ||
+                                f.sch.find(h)->state != ReqState::Finished ||
+                                f.sch.find(j)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(j)->state, (int)ReqState::Finished);
+}
+
+/* M3 + M2: a small higher-priority request (prompt seq_len <= kHighPriBypassTokens = 4096)
+ * bypasses a lower-priority claimant's capacity gate even when max_tokens == 0 and
+ * admit_kv_reserve (8192) pushes gate_blocks * bs > 4096 (M3), and claim_reclaim_jumpers()
+ * never preempts that higher-priority bypasser for a lower-priority claimant (M2). */
+TEST(claimant_priority_bypasses_lower_priority_claimant_when_small) {
+    Fixture f;
+    f.build(/*blocks=*/2000, /*states=*/64, /*max_tok=*/4096, /*max_ctx=*/32768);
+    f.cfg.admit_kv_reserve = 8192;          /* > kHighPriBypassTokens (4096): M3 regression */
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    /* A: 200 blocks (prompt 3120 + 80 max_tok); B: 1200 blocks (prompt 19000 + 200 max_tok).
+     * Sum = 1400 blocks, free = 600, minPre = 200 -> F + minPre = 800. */
+    const uint64_t a = f.submit(3120, 80, /*priority=*/0);
+    const uint64_t b = f.submit(19000, 200, /*priority=*/0);
+    for (int i = 0; i < 40 && (f.sch.find(a)->n_computed < 3120 || f.sch.find(b)->n_computed < 19000); ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    /* Claimant H = 800 blocks (prompt 12736 + 64 max_tok): F + minPre = 800 -> 0 slack. */
+    const uint64_t h = f.submit(12736, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+
+    /* Normal priority tiny request is blocked (0 slack).
+     * High-priority short prompt (256 tokens <= 4096) with max_tokens=0 (admit_kv_reserve=8192 ->
+     * gated 528 blocks = 8448 tokens > 4096, fits in 600 free) bypasses cleanly. */
+    const uint64_t normal_tiny = f.submit(64, 64, /*priority=*/0);      /* blocked */
+    const uint64_t voice       = f.submit(256, 0, /*priority=*/1);      /* 528 blocks <= 600 free */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK((int)f.sch.find(voice)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(normal_tiny)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    CHECK(f.sch.metrics().claimant_gate_blocked >= 1);
+
+    /* M2: when A finishes, B (1200) + voice (528) + H (800) = 2528 > 2000, while B + H = 2000 <= 2000.
+     * Reclaim MUST NOT preempt higher-priority `voice` for lower-priority claimant `h`! */
+    for (int i = 0; i < 120 && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(f.sch.step() != nullptr);
+    CHECK((int)f.sch.find(voice)->state != (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    f.commit_plain();
+}
+
+/* B1 regression: admitting multiple waiters in step N leaves waiting_ empty; step N+1 with a
+ * single held claimant + jumper must not read stale took_ indices out of bounds or overcount. */
+TEST(claimant_reclaim_does_not_read_stale_took_from_prior_step) {
+    Fixture f;
+    f.build(/*blocks=*/100, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/4096);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = 0;
+    CHECK_OK(f.start());
+
+    /* Step 1 admits 3 of 3 waiters in one shot (took_ had {0,1,2} and waiting_ became empty). */
+    const uint64_t a = f.submit(240, 30, /*priority=*/5);   /* 19 blocks */
+    const uint64_t b = f.submit(240, 200, /*priority=*/5);  /* 19 blocks */
+    const uint64_t c = f.submit(480, 200, /*priority=*/5);  /* 34 blocks -> sum 72 */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK((int)f.sch.find(a)->state != (int)ReqState::Waiting);
+    CHECK((int)f.sch.find(b)->state != (int)ReqState::Waiting);
+    CHECK((int)f.sch.find(c)->state != (int)ReqState::Waiting);
+
+    /* Step 2: submit one held claimant (waiting_.size() == 1 < stale took_ indices 1,2). */
+    const uint64_t h = f.submit(480, 64);                   /* 34 blocks: held beside 72 */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    /* Next step runs claim_reclaim_jumpers() while waiting_.size() == 1; must not touch stale took_. */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(h)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* With the policy on but no big waiter past its window, the walk is exactly today's: in-window
+ * backfill and post-window head-of-line, no claimant ever stamped. */
+TEST(the_claimant_policy_is_inert_without_a_big_waiter) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(150, 64, /*priority=*/5);   /* 14 blocks */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t c = f.submit(130, 64);                   /* 13: held beside A, not big */
+    const uint64_t s = f.submit(40, 8);                     /* 3: fits, passes C in-window */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
+    CHECK((int)f.sch.find(s)->state != (int)ReqState::Waiting);
+
+    for (int i = 0; i < 400 && (f.sch.find(a)->state != ReqState::Finished ||
+                                f.sch.find(c)->state != ReqState::Finished ||
+                                f.sch.find(s)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(s)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().claimants_total, 0);
+    CHECK_EQ(f.sch.metrics().claimant_gate_blocked, 0);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* --admit-claimant-min-pct: C (13 of 26 blocks) is not big at the default 50 (2 x 13 = 26, not
+ * more), so past its window it holds the line head-of-line and S waits behind it. At 0 any held
+ * waiter claims: C becomes the claimant and S (3 blocks; 13 <= 26 - (14 + 3) + 14 = 23) passes. */
+static void run_medium_waiter_claim(int64_t min_pct) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    f.cfg.admit_claimant_min_pct = min_pct;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(150, 64, /*priority=*/5);   /* 14 blocks */
+    for (int i = 0; i < 90 && f.sch.find(a)->output.size() < 58; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t c = f.submit(130, 64);    /* 13 blocks: held beside A; big only at min_pct < 50 */
+    CHECK(f.sch.step() != nullptr);          /* C held here: held_us stamped */
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));   /* past the window */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, min_pct < 50 ? 1 : 0);
+
+    const uint64_t s = f.submit(40, 8);      /* 3 blocks */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
+    if (min_pct < 50) {
+        CHECK((int)f.sch.find(s)->state != (int)ReqState::Waiting);   /* passed the capacity gate */
+        CHECK_EQ(f.sch.metrics().claimant_gate_blocked, 0);
+    } else {
+        CHECK_EQ((int)f.sch.find(s)->state, (int)ReqState::Waiting);  /* head-of-line behind C */
+    }
+
+    for (int i = 0; i < 400 && (f.sch.find(a)->state != ReqState::Finished ||
+                                f.sch.find(c)->state != ReqState::Finished ||
+                                f.sch.find(s)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(s)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, min_pct < 50 ? 1 : 0);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+TEST(a_medium_waiter_holds_the_line_at_the_default_min_pct) { run_medium_waiter_claim(50); }
+TEST(a_medium_waiter_claims_at_min_pct_0_and_a_short_filler_passes) { run_medium_waiter_claim(0); }
+
+/* The post-walk compaction merges took_ into waiting_ by queue position, so it needs took_
+ * ascending. Under a claimant the walk asks F2 (3 blocks) before F1 (6 blocks) and both pass
+ * the capacity gate (17 <= 30 - (16 + 3 + 6) + 16 = 21), so one step takes them as took_ = [2, 1]. */
+TEST(two_fillers_are_admitted_in_spt_order_in_one_claimant_step) {
+    Fixture f;
+    f.build(/*blocks=*/30, /*states=*/64);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    CHECK_OK(f.start());
+
+    const uint64_t r = f.submit(190, 64, /*priority=*/5);   /* 16 blocks */
+    for (int i = 0; i < 90 && f.sch.find(r)->output.size() < 28; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t b = f.submit(200, 100);   /* 17 blocks: big (2 x 17 > 30) */
+    CHECK(f.sch.step() != nullptr);          /* B held here: held_us stamped */
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);          /* B becomes the claimant */
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+
+    const uint64_t f1 = f.submit(60, 32);    /* 6 blocks */
+    const uint64_t f2 = f.submit(40, 8);     /* 3 blocks — asked before F1 */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    CHECK((int)f.sch.find(f1)->state != (int)ReqState::Waiting);
+    CHECK((int)f.sch.find(f2)->state != (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 0);
+    CHECK_EQ(f.sch.metrics().claimant_gate_blocked, 0);
+
+    for (int i = 0; i < 400 && (f.sch.find(r)->state != ReqState::Finished ||
+                                f.sch.find(b)->state != ReqState::Finished ||
+                                f.sch.find(f1)->state != ReqState::Finished ||
+                                f.sch.find(f2)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(r)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(f1)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(f2)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().admitted, 4);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* A refused input leaves waiting_ mid-walk: its successors shift down one in every structure
+ * that holds queue positions — claim_order_ and took_ alike. */
+TEST(a_ctx_failure_after_an_admission_compacts_the_claimant_walk) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/250);
+    f.cfg.admit_kv_reserve = 64;
+    f.cfg.admit_backfill_ms = 50;
+    f.cfg.admit_claimant = true;
+    CHECK_OK(f.start());
+
+    const uint64_t r = f.submit(150, 64, /*priority=*/5);   /* 14 blocks */
+    for (int i = 0; i < 90 && f.sch.find(r)->output.size() < 28; ++i) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    const uint64_t b = f.submit(200, 100);   /* 17 blocks: big */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().claimants_total, 1);
+
+    const uint64_t x = f.submit(250, 40);    /* prompt fills the 250 context: fails its turn */
+    const uint64_t s = f.submit(40, 8);      /* 3 blocks: asked before X */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Failed);
+    CHECK((int)f.sch.find(s)->state != (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    for (int i = 0; i < 400 && (f.sch.find(r)->state != ReqState::Finished ||
+                                f.sch.find(b)->state != ReqState::Finished ||
+                                f.sch.find(s)->state != ReqState::Finished); ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(r)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(s)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().admitted, 3);
+    CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
 /* The gate when the running set drains: B and C were both held behind A, and each fits the empty
  * pool alone but not beside the other. The step after A finishes must admit one of them, not both:
  * this step's admissions join running_ only after the walk, so a gate that is skipped while
@@ -13567,4 +14049,42 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     CHECK_EQ((int)f.sch.find(good)->state, (int)ReqState::Running);
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
+}
+
+/* Elastic KV (Brilliance): fresh_fits must count recallable flex room (held_blocks + available_blocks)
+ * so a pool shrunk below its carve still admits and grows when flex room exists, and holds when the
+ * fleet has no flex room left (e.g. another model occupies the card). */
+TEST(kv_fit_gate_uses_elastic_capacity_with_flex_room) {
+    /* Case 1: live < carve (40 unbacked of 64 blocks = 24 live), plenty of flex room -> NOT held. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/64, /*states=*/8, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.admit_kv_reserve = 64;   /* 4 blocks reserve (block_size=16) */
+        CHECK_OK(f.start());
+        f.kv.unbacked = 40;
+        f.kv.flex_room_blocks = -1;    /* fleet can return all 40 unbacked blocks */
+        f.submit(256, 64);             /* 16 + 4 = 20 blocks */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(1);
+        f.submit(256, 64);             /* 20 + 20 = 40 blocks: > 24 live, <= 64 cap -> admitted */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.metrics().admit_kv_held, 0);
+        CHECK_EQ((int)f.sch.metrics().running, 2);
+    }
+    /* Case 2: live < carve (40 unbacked of 64 = 24 live), flex room == 0 -> held. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/64, /*states=*/8, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.admit_kv_reserve = 64;
+        CHECK_OK(f.start());
+        f.kv.unbacked = 40;
+        f.kv.flex_room_blocks = 0;     /* another model holds the card: cap == 24 live */
+        f.submit(256, 64);             /* 20 blocks: idle admits */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(1);
+        f.submit(256, 64);             /* 20 + 20 = 40 > 24 cap -> held */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.metrics().admit_kv_held, 1);
+        CHECK_EQ((int)f.sch.metrics().running, 1);
+    }
 }

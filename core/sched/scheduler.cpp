@@ -213,6 +213,23 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     has_linear_state_ = false;
     for (const auto& g : kvgeom_.g) if (!g.paged) has_linear_state_ = true;
 
+    /* --admit-claimant: the pool the policy measures against — the binding full group, the paged
+     * one with the fewest blocks. Window pools never bind (fresh_fits), and a model with no full
+     * group has nothing to protect, so the policy stays inert. The group index is fixed here; its
+     * elastic capacity (held_blocks + available_blocks) is read dynamically per step. */
+    claim_group_ = -1;
+    int64_t claim_pool = 0;
+    for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
+        if (kvgeom_.g[i].kind != RAD_KV_FULL) continue;
+        const int64_t t = kv->total_blocks((int32_t)i);
+        if (t <= 0) continue;
+        if (claim_group_ < 0 || t < claim_pool) { claim_group_ = (int32_t)i; claim_pool = t; }
+    }
+    /* The claimant walk's scratch, reserved once: the step path takes no allocations. Queue
+     * depths past this reallocate once on growth and hold the capacity. */
+    claim_order_.reserve(1024);
+    claim_keys_.reserve(1024);
+
     /* R-SWA: which groups carry runtime per-sequence windows, and the W they arm a sequence
      * with. Empty unless the engine declared one (KVManager::declare_runtime_window), so a model
      * with a fixed window (gemma4) takes none of the runtime-window paths. */
@@ -788,6 +805,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * it zero for the same reason -- a stale stamp would read as an earlier admission. */
     s.admitted_us = 0;
     s.held_us = 0;
+    s.claimed = false;
+    s.jumped_claim_id = 0;
     s.slot = slot;
     s.card = -1;
     s.running = false;
@@ -2371,6 +2390,7 @@ bool Scheduler::preempt_back() {
     r.n_draft = 0;
     r.draft = nullptr;
     s.running = false;
+    s.jumped_claim_id = 0;
 
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
@@ -2845,6 +2865,9 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
             for (int32_t slot : running_)
                 if (const SchedReq& rs = *reqs_[(size_t)slot]; rs.req)
                     need += blocks_still_needed(*rs.req, (int32_t)g, gg.block_size);
+            for (size_t at : took_)
+                if (const SchedReq& rs = *reqs_[(size_t)waiting_[at]]; rs.req)
+                    need += blocks_still_needed(*rs.req, (int32_t)g, gg.block_size);
             if (need > kv_->available_blocks((int32_t)g)) return false;
         }
         return true;
@@ -2982,6 +3005,144 @@ bool Scheduler::fresh_fits(const SchedReq& s) const {
     return true;
 }
 
+/* ------------------------------------------------------------------ the claimant policy */
+/* --admit-claimant: pure capacity line-jump + SPT + jumper reclaim. The frontmost big waiter held
+ * past its backfill window is asked first, ungated. Smaller fillers behind it are walked by
+ * (priority DESC, gated KV footprint ASC, arrival ASC) and admitted only if buffer plus the
+ * smallest pre-claim runner (jumped_claim_id != h.id) still fits the claimant:
+ *   G_c < G_h  and  G_h <= cap - (sumAll + G_c) + minPre
+ * If decode growth of active jumpers ever prevents h from fitting once pre-claim runners free
+ * enough room, claim_reclaim_jumpers() preempts h's labelled jumpers newest-first at the top of
+ * step() so h starts immediately in the same step. */
+
+bool Scheduler::claim_is_big(const SchedReq& s) const {
+    if (claim_group_ < 0 || !s.req) return false;
+    const int64_t total = kv_->total_blocks(claim_group_);
+    const int64_t cap = std::min(total, kv_->held_blocks(claim_group_) + kv_->available_blocks(claim_group_));
+    /* --admit-claimant-min-pct: 50 is the model's 2w > T; 0 is any held waiter (w > 0). */
+    return 100 * gate_blocks(s, (size_t)claim_group_, true) >
+           cfg_.admit_claimant_min_pct * cap;
+}
+
+bool Scheduler::claim_capacity_ok(const SchedReq& h, const SchedReq& c) const {
+    if (claim_group_ < 0 || !h.req || !c.req) return true;
+    const uint64_t hid = h.req->id;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const int64_t total = kv_->total_blocks((int32_t)g);
+        if (kvgeom_.g[g].kind != RAD_KV_FULL || total <= 0) continue;
+        const int64_t cap = std::min(total, kv_->held_blocks((int32_t)g) + kv_->available_blocks((int32_t)g));
+        const int64_t Gh = gate_blocks(h, g, true);
+        const int64_t Gc = gate_blocks(c, g, true);
+        if (Gh >= total) continue;           /* never fits the carve: pass-through */
+        if (Gc >= Gh) return false;          /* peer-sized or larger may not jump the claimant */
+        if (Gh > cap) continue;              /* temporarily flex-shrunk below h: don't deadlock small fillers */
+        int64_t sum_all = 0;
+        int64_t min_pre = INT64_MAX;
+        for (int32_t slot : running_) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (!rs.req) continue;
+            const int64_t gb = gate_blocks(rs, g, false);
+            sum_all += gb;
+            if (rs.jumped_claim_id != hid && gb < min_pre) min_pre = gb;
+        }
+        /* Earlier admissions in this same claimant step are also jumpers (excluded from min_pre). */
+        for (size_t at : took_) {
+            const SchedReq& t = *reqs_[(size_t)waiting_[at]];
+            if (t.req) sum_all += gate_blocks(t, g, false);
+        }
+        if (min_pre == INT64_MAX) return false;
+        if (Gh > cap - (sum_all + Gc) + min_pre) return false;
+    }
+    return true;
+}
+
+int32_t Scheduler::find_claimant(size_t* pos_out) const {
+    if (!cfg_.admit_claimant || cfg_.admit_backfill_ms <= 0) return -1;
+    const int64_t now = mono_us();
+    for (size_t k = 0; k < waiting_.size(); ++k) {
+        const SchedReq& s = *reqs_[(size_t)waiting_[k]];
+        if (s.req && s.req->state == ReqState::Waiting && s.req->n_computed == 0 &&
+            claim_is_big(s) && s.held_us != 0 &&
+            now - s.held_us >= cfg_.admit_backfill_ms * 1000) {
+            if (pos_out) *pos_out = k;
+            return waiting_[k];
+        }
+    }
+    return -1;
+}
+
+bool Scheduler::claim_reclaim_jumpers() {
+    if (running_.empty()) return false;
+    const int32_t claimant = find_claimant();
+    if (claimant < 0) return false;
+    SchedReq& cs = *reqs_[(size_t)claimant];
+    const uint64_t hid = cs.req->id;
+    /* Cooldown prevents per-step reclaim/re-admit ping-pong if admit_one refuses the claimant
+     * for a non-KV reason (restore wait, state slots, card limit). */
+    if (claim_reclaim_id_ == hid && step_seq_ - claim_reclaim_step_ < kClaimReclaimCooldownSteps)
+        return false;
+    if (cs.req->media && !media_ready(cs)) return false;
+    const bool fits_now = fresh_fits(cs) && (int64_t)running_.size() < cfg_.max_seqs;
+    if (fits_now) return false;
+
+    /* Only jumpers with priority <= claimant's priority may be reclaimed (never invert priority
+     * by preempting a higher-priority bypasser for a lower-priority claimant). */
+    const int cpri = cs.req->priority;
+    auto reclaimable = [&](const SchedReq& rs) {
+        return rs.req && rs.jumped_claim_id == hid && rs.req->priority <= cpri;
+    };
+    int64_t non_jumpers = 0;
+    bool any_jumper = false;
+    for (int32_t slot : running_) {
+        const SchedReq& rs = *reqs_[(size_t)slot];
+        if (reclaimable(rs)) any_jumper = true;
+        else ++non_jumpers;
+    }
+    if (!any_jumper || non_jumpers >= cfg_.max_seqs) return false;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const int64_t total = kv_->total_blocks((int32_t)g);
+        if (kvgeom_.g[g].kind != RAD_KV_FULL || total <= 0) continue;
+        const int64_t cap = std::min(total, kv_->held_blocks((int32_t)g) + kv_->available_blocks((int32_t)g));
+        int64_t need = gate_blocks(cs, g, true);
+        for (int32_t slot : running_) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (rs.req && !reclaimable(rs)) need += gate_blocks(rs, g, false);
+        }
+        if (need > cap) return false;
+    }
+
+    /* Preempt reclaimable jumpers (lowest priority first, then newest arrival) until cs fits,
+     * so cs is admitted in this same step. */
+    bool preempted = false;
+    while (!fresh_fits(cs) || (int64_t)running_.size() >= cfg_.max_seqs) {
+        int32_t victim = -1;
+        int best_pri = INT_MAX;
+        uint64_t newest = 0;
+        for (int32_t slot : running_) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (!reclaimable(rs)) continue;
+            const int pri = rs.req->priority;
+            if (victim < 0 || pri < best_pri || (pri == best_pri && rs.arrival > newest)) {
+                victim = slot;
+                best_pri = pri;
+                newest = rs.arrival;
+            }
+        }
+        if (victim < 0) break;
+        if (victim != running_.back()) {
+            running_.erase(std::find(running_.begin(), running_.end(), victim));
+            running_.push_back(victim);
+        }
+        (void)preempt_back();
+        preempted = true;
+    }
+    if (preempted) {
+        claim_reclaim_id_ = hid;
+        claim_reclaim_step_ = step_seq_;
+    }
+    return preempted;
+}
+
 bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
     if (!s.req || s.req->state != ReqState::Preempted) return false;
     /* 0 means fall back on the next step; a timed request must have been preempted before. */
@@ -3012,7 +3173,9 @@ const RadBatch* Scheduler::step(int* status) {
     /* The last step's admissions have read their snapshots: its forward committed before this. */
     if (pc_) pc_->begin_step();
 
+    ++step_seq_;
     plan_.reset();
+    took_.clear();
     plan_.spec_is_tree = tree_;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
@@ -3129,20 +3292,34 @@ const RadBatch* Scheduler::step(int* status) {
     /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, with the
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing
      * decoding there is nothing to give steps to, and the hold is dropped. */
-    bool any_decoding = false;
+    auto scan_decoding = [&] {
+        bool dec = false;
+        if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
+            for (int32_t slot : running_) {
+                const SchedReq& s = *reqs_[(size_t)slot];
+                if (!s.req || !s.running) continue;
+                const Request& r = *s.req;
+                if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+                dec = true;
+                break;
+            }
+        }
+        return dec;
+    };
+    bool any_decoding = scan_decoding();
     bool hold_prefill = false;
     held_prefill_ = 0;
     if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
-        for (int32_t slot : running_) {
-            const SchedReq& s = *reqs_[(size_t)slot];
-            if (!s.req || !s.running) continue;
-            const Request& r = *s.req;
-            if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
-            any_decoding = true;
-            break;
-        }
         if (!any_decoding) interleave_left_ = 0;
         hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
+    }
+    /* --admit-claimant: if a held claimant can fit once its own labelled jumpers yield, reclaim
+     * them before running_ is planned into plan_.e so the claimant is admitted this step. Re-scan
+     * any_decoding afterwards so mixed_target_active_ reflects the post-reclaim runners. */
+    const bool reclaimed_jumpers = !hold_prefill && claim_reclaim_jumpers();
+    if (reclaimed_jumpers) {
+        any_decoding = scan_decoding();
+        if (!any_decoding) interleave_left_ = 0;
     }
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
 
@@ -3530,18 +3707,55 @@ const RadBatch* Scheduler::step(int* status) {
         took_.clear();
         /* Until the walk says otherwise, a waiting request was not reached this step. */
         for (int32_t w : waiting_) reqs_[(size_t)w]->wait_why = kWaitQueued;
+
+        /* --admit-claimant: the frontmost fresh big waiter held past its backfill window is this
+         * step's claimant. It is asked first, ungated; remaining waiters are walked by (priority
+         * DESC, gated KV footprint ASC, arrival ASC) and gated by claim_capacity_ok() (plus small
+         * high-priority bypass and overdue-preempted exemption). */
+        size_t cpos = 0;
+        int32_t claimant = find_claimant(&cpos);
+        bool lindsay = claimant >= 0;
+        if (lindsay) {
+            SchedReq& cs = *reqs_[(size_t)claimant];
+            if (!cs.claimed) {
+                cs.claimed = true;
+                ++m_.claimants_total;
+            }
+            /* Claimant first, then remaining waiters by (priority DESC, gated footprint ASC, pos ASC). */
+            claim_order_.resize(waiting_.size());
+            claim_keys_.resize(waiting_.size());
+            for (size_t k = 0; k < waiting_.size(); ++k) {
+                claim_order_[k] = k;
+                const SchedReq& ws = *reqs_[(size_t)waiting_[k]];
+                claim_keys_[k] = (claim_group_ >= 0 && ws.req)
+                    ? gate_blocks(ws, (size_t)claim_group_, true) : 0;
+            }
+            std::swap(claim_order_[0], claim_order_[cpos]);
+            std::sort(claim_order_.begin() + 1, claim_order_.end(),
+                [&](size_t a, size_t b) {
+                    const int pa = reqs_[(size_t)waiting_[a]]->req->priority;
+                    const int pb = reqs_[(size_t)waiting_[b]]->req->priority;
+                    if (pa != pb) return pa > pb;
+                    if (claim_keys_[a] != claim_keys_[b]) return claim_keys_[a] < claim_keys_[b];
+                    return a < b;
+                });
+        }
         size_t at = 0;
         bool reclaimed_idle_states = false;
-        while (at < waiting_.size() &&
+        /* close_request can shrink waiting_ mid-walk (a refused input), so the bound is
+         * re-evaluated every iteration; in lindsay mode claim_order_ is compacted in lockstep. */
+        while ((lindsay ? at < claim_order_.size() : at < waiting_.size()) &&
                (int64_t)running_.size() < admit_cap &&
                (int64_t)plan_.e.size() < admit_cap && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
-            int32_t slot = waiting_[at];
+            const size_t pos = lindsay ? claim_order_[at] : at;
+            int32_t slot = waiting_[pos];
             SchedReq& s = *reqs_[(size_t)slot];
             /* Generation reserves one position after the prompt. An embedding consumes just
              * the prompt, so its exact context boundary fits without a generation slot.
-             * close_request removes a refused input from waiting_, so `at` names the next one. */
+             * close_request removes a refused input from waiting_, so `at` names the next one;
+             * the claimant order tracks the compaction. */
             if (ctx_limit_ > 0 &&
                 (s.seq_len() > ctx_limit_ || (!s.req->embed && s.seq_len() == ctx_limit_))) {
                 RAD_WARN("request %llu failed: %lld tokens leave no room in a %lld-token context",
@@ -3549,6 +3763,16 @@ const RadBatch* Scheduler::step(int* status) {
                          (long long)ctx_limit_);
                 close_request(s, ReqState::Failed, "context_length_exceeded", false, true,
                               RAD_E_FULL, "it leaves no room in the context");
+                if (lindsay) {
+                    /* The failed request leaves waiting_: its successors shift down one, and it
+                     * drops out of the walk order at index `at`, where pos was read. took_ holds
+                     * queue positions too, so it shifts with them. Keep lindsay true for
+                     * claim_order_ indexing so remaining entries are visited at most once. */
+                    for (size_t& q : claim_order_) if (q > pos) --q;
+                    claim_order_.erase(claim_order_.begin() + (long)at);
+                    for (size_t& q : took_) if (q > pos) --q;
+                    if (slot == claimant) claimant = -1;
+                }
                 continue;
             }
             /* Media first: a request whose items are not encoded keeps its place and the next is
@@ -3556,9 +3780,10 @@ const RadBatch* Scheduler::step(int* status) {
             if (s.req->media && !media_ready(s)) { s.wait_why = kWaitMedia; ++at; continue; }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
-             * admission into a refusal. */
+             * admission into a refusal. "Next" is walk order: claim_order_ under a claimant. */
             const int64_t areserve =
-                share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                share_step && !s.req->embed &&
+                at + 1 < (lindsay ? claim_order_.size() : waiting_.size()) &&
                 (int64_t)running_.size() + 1 < admit_cap &&
                 (int64_t)plan_.e.size() + 1 < admit_cap && free_cards_.size() > 1
                     ? share_tok : 0;
@@ -3568,11 +3793,28 @@ const RadBatch* Scheduler::step(int* status) {
             admission_reclaim_pending_ = false;
             const int64_t mixed_target_shares = mixed_target_active_
                 ? std::min<int64_t>(
-                    (int64_t)waiting_.size() - (int64_t)at - 1,
+                    (int64_t)(lindsay ? claim_order_.size() : waiting_.size()) - (int64_t)at - 1,
                     std::min<int64_t>(
                         admit_cap - (int64_t)plan_.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
                 : 0;
+            /* --admit-claimant: capacity line-jump gate behind an active claimant. Overdue
+             * preempted requests are exempt (the overdue loop made room for them); small
+             * higher-priority requests (<= kHighPriBypassTokens) bypass the gate and are still
+             * labelled with jumped_claim_id on admission so they cannot pull minPre down. */
+            if (claimant >= 0 && slot != claimant) {
+                const SchedReq& cs = *reqs_[(size_t)claimant];
+                const bool overdue_pre =
+                    s.req->state == ReqState::Preempted && preempt_wait_overdue(s);
+                const bool small_hipri =
+                    s.req->priority > cs.req->priority && s.seq_len() <= kHighPriBypassTokens;
+                if (!overdue_pre && !small_hipri && !claim_capacity_ok(cs, s)) {
+                    s.wait_why = kWaitBehind;
+                    ++m_.claimant_gate_blocked;
+                    ++at;
+                    continue;
+                }
+            }
             const int as = admit_one(s, budget, areserve,
                                      std::max<int64_t>(0, mixed_target_shares));
             /* An idle engine that cannot start this request will not be able to on the next
@@ -3589,6 +3831,12 @@ const RadBatch* Scheduler::step(int* status) {
                          (unsigned long long)s.req->id, s.req->prompt.size(), rad_strerror(as));
                 close_request(s, ReqState::Failed, "idle_admission", false, true, as,
                               "the prompt does not fit the KV cache with nothing running");
+                if (lindsay) {
+                    for (size_t& q : claim_order_) if (q > pos) --q;
+                    claim_order_.erase(claim_order_.begin() + (long)at);
+                    for (size_t& q : took_) if (q > pos) --q;
+                    if (slot == claimant) claimant = -1;
+                }
                 continue;
             }
             /* A preempted request waiting for its whole-recompute gate lets the next one be asked;
@@ -3608,18 +3856,34 @@ const RadBatch* Scheduler::step(int* status) {
                 continue;
             }
             /* A held request lets smaller ones behind it in, for --admit-backfill-ms; after
-             * that nothing passes it, so the pool drains until it fits. */
+             * that nothing passes it, so the pool drains until it fits. While a claimant is active
+             * there is no head of line: it is asked first every step and fillers behind it are
+             * gated by claim_capacity_ok. */
             if (as == kAdmitHold) {
                 s.wait_why = kWaitKvHold;
-                if (cfg_.admit_backfill_ms > 0 &&
-                    mono_us() - s.held_us < cfg_.admit_backfill_ms * 1000) { ++at; continue; }
-                for (size_t k = at + 1; k < waiting_.size(); ++k)
-                    reqs_[(size_t)waiting_[k]]->wait_why = kWaitBehind;
+                if (claimant >= 0 || (cfg_.admit_backfill_ms > 0 &&
+                                      mono_us() - s.held_us < cfg_.admit_backfill_ms * 1000)) {
+                    ++at;
+                    continue;
+                }
+                if (lindsay) {
+                    for (size_t k = at + 1; k < claim_order_.size(); ++k)
+                        reqs_[(size_t)waiting_[claim_order_[k]]]->wait_why = kWaitBehind;
+                } else {
+                    for (size_t k = pos + 1; k < waiting_.size(); ++k)
+                        reqs_[(size_t)waiting_[k]]->wait_why = kWaitBehind;
+                }
                 break;
             }
             if (as < 0 && admission_failure_ == AdmissionFailure::Allocator) {
                 close_request(s, ReqState::Failed, "admission_allocator", false, true, as,
                               "cache allocation failed during admission");
+                if (lindsay) {
+                    for (size_t& q : claim_order_) if (q > pos) --q;
+                    claim_order_.erase(claim_order_.begin() + (long)at);
+                    for (size_t& q : took_) if (q > pos) --q;
+                    if (slot == claimant) claimant = -1;
+                }
                 continue;
             }
             /* Keep FIFO while a runner can free room, or a deferred owner still needs its
@@ -3636,6 +3900,12 @@ const RadBatch* Scheduler::step(int* status) {
                 if (!admission_reclaim_pending_) {
                     close_request(s, ReqState::Failed, "admission_capacity", false, true, as,
                                   "cache capacity unavailable on an idle engine");
+                    if (lindsay) {
+                        for (size_t& q : claim_order_) if (q > pos) --q;
+                        claim_order_.erase(claim_order_.begin() + (long)at);
+                        for (size_t& q : took_) if (q > pos) --q;
+                        if (slot == claimant) claimant = -1;
+                    }
                     continue;
                 }
             }
@@ -3655,13 +3925,46 @@ const RadBatch* Scheduler::step(int* status) {
                          (unsigned long long)s.req->id, rad_strerror(as));
                 close_request(s, ReqState::Failed, "preempt_admission", false, true, as,
                               "overdue preempted prefill could not be admitted on an idle engine");
+                if (lindsay) {
+                    for (size_t& q : claim_order_) if (q > pos) --q;
+                    claim_order_.erase(claim_order_.begin() + (long)at);
+                    for (size_t& q : took_) if (q > pos) --q;
+                    if (slot == claimant) claimant = -1;
+                }
                 continue;
             }
-            if (as < 0) {                          /* head of line: do not admit behind it */
+            if (as < 0) {
                 s.wait_why = kWaitKvRoom;
-                for (size_t k = at + 1; k < waiting_.size(); ++k)
-                    reqs_[(size_t)waiting_[k]]->wait_why = kWaitBehind;
-                break;
+                /* Head of line: do not admit behind it — unless a claimant is being protected, in
+                 * which case the walk backfills past the refusal (a smaller request may survive
+                 * it), except when no card is left for anyone. */
+                if (claimant < 0 || free_cards_.empty()) {
+                    /* The requests behind are the walk's remainder; in queue order that would
+                     * mark already-admitted entries and miss earlier-queue ones walked later. */
+                    if (lindsay) {
+                        for (size_t k = at + 1; k < claim_order_.size(); ++k)
+                            reqs_[(size_t)waiting_[claim_order_[k]]]->wait_why = kWaitBehind;
+                    } else {
+                        for (size_t k = pos + 1; k < waiting_.size(); ++k)
+                            reqs_[(size_t)waiting_[k]]->wait_why = kWaitBehind;
+                    }
+                    break;
+                }
+                ++at;
+                continue;
+            }
+            const bool admitted_claimant = (slot == claimant);
+            if (admitted_claimant) {
+                ++m_.claimant_admitted;
+                const uint64_t hid = s.req->id;
+                s.jumped_claim_id = 0;
+                if (claim_reclaim_id_ == hid) claim_reclaim_id_ = 0;
+                for (int32_t rslot : running_)
+                    if (reqs_[(size_t)rslot]->jumped_claim_id == hid)
+                        reqs_[(size_t)rslot]->jumped_claim_id = 0;
+                claimant = -1;
+            } else {
+                s.jumped_claim_id = claimant >= 0 ? reqs_[(size_t)claimant]->req->id : 0;
             }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
                 capped_at = (int32_t)plan_.e.size();
@@ -3701,10 +4004,15 @@ const RadBatch* Scheduler::step(int* status) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
             }
             budget -= s.sched_tokens;
-            took_.push_back(at);
+            took_.push_back(pos);
             ++at;
+            if (admitted_claimant && reclaimed_jumpers) break;
         }
         if (!took_.empty()) {
+            /* Under a claimant the walk admits in SPT order, so took_ is not ascending; the merge
+             * below walks waiting_ in queue order and needs it. Knob-off it is already ascending
+             * (queue order), where this is a no-op. */
+            std::sort(took_.begin(), took_.end());
             for (size_t i : took_) queue_insert(running_, waiting_[i]);
             size_t w = 0, k = 0;
             for (size_t i = 0; i < waiting_.size(); ++i) {
@@ -3712,6 +4020,7 @@ const RadBatch* Scheduler::step(int* status) {
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+            took_.clear();
         }
     }
 
@@ -4968,10 +5277,12 @@ void Scheduler::step_finished() {
     /* The window ages by all elapsed time, idle included; only the busy part is added as time the
      * tokens took. */
     const double aged = std::chrono::duration<double>(step_end - last_step_at_).count();
-    /* The learned step costs: --prefill-interleave auto's (interleave_steps) and --chunk-slices
-     * auto's m law (chunk_slice_count). A chunk group's sub-step is neither a chunk step nor a
-     * decode step -- it lasts C/m + D -- so it teaches nothing here (S-02). */
-    if (wall > 0 && plan_.slice_m == 0 && (cfg_.prefill_interleave < 0 || cfg_.chunk_slices < 0))
+    /* The step costs: --prefill-interleave auto's interleave_steps, --chunk-slices auto's m law
+     * (chunk_slice_count), and the claimant gate's finish estimates. Fed on every timed step but a
+     * chunk group's sub-step, which lasts C/m + D and teaches nothing (S-02). In non-auto modes the
+     * interleave reader ignores them, so this only warms the claimant estimator: a gate running on
+     * the cold fallbacks would let its anchor erode with the claimant's wait time. */
+    if (wall > 0 && plan_.slice_m == 0)
         step_cost_locked(plan_.phase != RAD_PHASE_DECODE, wall);
     if (wall > 0) {
         constexpr double kWindowS = 1.0;
@@ -5702,6 +6013,8 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.encode_started_ns = enc_started_ns_;
     m.admit_kv_reserve  = cfg_.admit_kv_reserve;
     m.admit_backfill_ms = cfg_.admit_backfill_ms;
+    m.admit_claimant    = cfg_.admit_claimant ? 1 : 0;
+    m.admit_claimant_min_pct = cfg_.admit_claimant_min_pct;
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
     m.aged_waiting = 0;

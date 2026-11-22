@@ -77,9 +77,11 @@ struct SchedMetrics : rad::SchedMetricsCommon {
     double  draft_acceptance = 0.0;   /* 0..1, spec §10 */
     static const int MAX_DRAFT_POS = RAD_METRICS_MAX_SPEC;
     double  draft_depth_adaptive = 0.0;
-    /* The queue policy as configured: --admit-kv-reserve, --admit-backfill-ms. */
+    /* The queue policy as configured: --admit-kv-reserve, --admit-backfill-ms, --admit-claimant. */
     int64_t admit_kv_reserve = 0;
     int64_t admit_backfill_ms = 0;
+    int64_t admit_claimant = 0;
+    int64_t admit_claimant_min_pct = 0;
     int64_t total_requests = 0;
 };
 

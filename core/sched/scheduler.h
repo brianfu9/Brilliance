@@ -61,6 +61,11 @@ struct SchedReq {
     uint64_t spec_accepted = 0;
     int64_t  held_us = 0;        /* when admission first held it for KV room (--admit-kv-reserve);
                                   * 0 if never. Bounds how long others may pass it (--admit-backfill-ms). */
+    bool     claimed = false;    /* --admit-claimant: true once this waiter has been counted as a
+                                  * claimant (crossed the hold window). Reset on slot reuse. */
+    uint64_t jumped_claim_id = 0; /* --admit-claimant: request id of the claimant this runner jumped
+                                   * past, or 0. Excluded from minPre and eligible for reclaim if
+                                   * decode growth delays the claimant. */
     uint8_t  wait_why = 0;       /* Scheduler::WaitWhy: what the last admission walk said, for
                                   * the live request table only */
 
@@ -1292,6 +1297,28 @@ private:
     /* The blocks fresh_fits counts for `s` in paged group `g`: a `fresh` request's whole prompt,
      * or what an admitted one holds or still needs, plus its output reserve. */
     int64_t gate_blocks(const SchedReq& s, size_t g, bool fresh) const;
+    /* --admit-claimant: is `s` big on the binding group — does its whole commitment alone take
+     * more than --admit-claimant-min-pct of that pool? (Default 50: the model's 2w > T.) */
+    bool claim_is_big(const SchedReq& s) const;
+    /* --admit-claimant: frontmost fresh big waiter held past --admit-backfill-ms, or -1. */
+    int32_t find_claimant(size_t* pos_out = nullptr) const;
+    /* --admit-claimant: capacity line-jump gate. True iff admitting `c` beside active runners
+     * still leaves claimant `h` fitting once any pre-claim runner (jumped_claim_id != h.id)
+     * finishes: G_c < G_h and G_h <= cap - (sumAll + G_c) + minPre on every full-attention group. */
+    bool claim_capacity_ok(const SchedReq& h, const SchedReq& c) const;
+    /* --admit-claimant: if a fresh claimant is held only because its own labelled jumpers (plus
+     * decode growth) occupy the pool, preempt those jumpers (priority ASC, newest-first; never
+     * higher priority than the claimant) until fresh_fits(h) so h is admitted in this same step.
+     * Returns true if any jumper was preempted. */
+    bool claim_reclaim_jumpers();
+    /* Higher-priority requests whose prompt length (seq_len()) is at most this many tokens bypass
+     * a lower-priority claimant's capacity gate (independent of admit-kv-reserve; still subject to
+     * fresh_fits and labelled with jumped_claim_id). */
+    static constexpr int64_t kHighPriBypassTokens = 4096;
+    static constexpr int64_t kClaimReclaimCooldownSteps = 8;
+    int64_t  step_seq_ = 0;
+    uint64_t claim_reclaim_id_ = 0;
+    int64_t  claim_reclaim_step_ = 0;
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();
@@ -1308,6 +1335,14 @@ private:
     static constexpr int kAdmitHold = 2;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
+    /* --admit-claimant: the binding full-attention group — the paged full group with the fewest
+     * blocks; -1 when there is none, which leaves the policy inert. */
+    int32_t  claim_group_ = -1;
+    /* The claimant walk's order: positions in waiting_, claimant first, the rest by priority DESC,
+     * gated KV footprint ASC, then queue order. Reused across steps, like took_. */
+    std::vector<size_t> claim_order_;
+    /* Each waiting request's gated block commitment on claim_group_, keyed by queue position. */
+    std::vector<int64_t> claim_keys_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
      * since std::stable_partition would take a temporary buffer from the allocator every step. */
     std::vector<StepEntry> part_;

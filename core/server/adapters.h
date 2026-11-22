@@ -111,6 +111,8 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.draft_depth_adaptive = m.draft_depth_adaptive;
     o.admit_kv_reserve = m.admit_kv_reserve;
     o.admit_backfill_ms = m.admit_backfill_ms;
+    o.admit_claimant = m.admit_claimant;
+    o.admit_claimant_min_pct = m.admit_claimant_min_pct;
     return o;
 }
 

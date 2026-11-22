@@ -742,6 +742,18 @@ const std::vector<ConfigOpt>& config_opts() {
                 "--admit-kv-reserve holds; after that nothing passes it.\n"
                 "0 (default) never",
                 &Config::admit_backfill_ms, 0, INT64_MAX, "off"),
+        opt_flag("--admit-claimant",
+                "the frontmost big waiter held past --admit-backfill-ms is\n"
+                "asked first, and smaller fillers may skip past it only when\n"
+                "buffer plus the smallest pre-claim runner still fits the\n"
+                "claimant (with jumper reclaim on decode growth). Inert\n"
+                "without --admit-kv-reserve and --admit-backfill-ms",
+                &Config::admit_claimant),
+        opt_int("--admit-claimant-min-pct", "N",
+                "a held waiter is big enough to claim when its whole\n"
+                "commitment takes more than N% of the KV pool.\n"
+                "50 (default) = more than half; 0 = any held waiter",
+                &Config::admit_claimant_min_pct, 0, 99),
         opt_custom("--sched-policy", "MODE",
                 "latency (default): waiting requests are admitted in arrival\n"
                 "order; throughput: the one with the least prefill left after\n"

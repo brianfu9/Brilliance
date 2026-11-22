@@ -20,6 +20,8 @@ struct SchedMetrics : SchedMetricsCommon {
     /* The queue policy, as configured, so a client can draw what admission decides. */
     int64_t admit_kv_reserve = 0;
     int64_t admit_backfill_ms = 0;
+    int64_t admit_claimant = 0;
+    int64_t admit_claimant_min_pct = 0;
 
     /* Cumulative request outcome counters. */
     int64_t admitted = 0;

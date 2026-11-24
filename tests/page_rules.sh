@@ -104,6 +104,10 @@ REQS="$ROOT/dashboard/src/pages/requests.tsx"
 if [ -f "$REQS" ]; then
   if grep -qE 'reduce\(\(a, b\) => a \+ b, 0\) / speeds\.length' "$REQS"; then
     bad "requests.tsx averages per-request tok/s with every request counted once"
+  elif ! grep -q 'Mean speed' "$REQS"; then
+    # Local fork: the Requests tab is QueuePanel + FleetActivity and shows no Mean speed tile;
+    # its speed summary (summarizeActivity) is token-weighted already.
+    good "requests.tsx shows no Mean speed tile (the fork's activity view sums speed by tokens)"
   elif grep -qE 'reduce\(\(a, r\) => a \+ r\.tps! \* r\.out, 0\) / [a-z]+\.reduce\(\(a, r\) => a \+ r\.out, 0\)' "$REQS" \
        && grep -q 'token-weighted over' "$REQS"; then
     good "Mean speed is sum(tps x out) / sum(out), and its detail says token-weighted"

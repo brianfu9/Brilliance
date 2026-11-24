@@ -16,6 +16,8 @@ export interface HistoryBody<Live> {
   t: number[]
   c: Columns
   requests?: FinishedRequest[]
+  oldest_n?: number
+  model_stats?: Record<string, Stats>
   live: Live | null
 }
 

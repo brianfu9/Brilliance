@@ -365,6 +365,7 @@ on Windows.
 | `checkpoint-interval` | a model (or `defaults:`) | linear-attention state checkpoint interval, in tokens | 2048 | whole number | operator | `core/config.cpp:229` |
 | `checkpoint-slots` | a model (or `defaults:`) | linear-state or sliding-window snapshots the server holds in total, in pinned host memory. Default auto: what checkpoint-policy keeps for a max-model-len session, plus one, for each of max-num-seqs, within an eighth of host memory. N fixes the total; 0 keeps none Pinned host memory. | auto | whole number | operator | `core/config.cpp:261` |
 | `checkpoint-policy` | a model (or `defaults:`) | which snapshots a session retains: geometric-backoff (default), tip-only, keep-all | geometric-backoff | name | operator | `core/config.cpp:277` |
+| `prefix-cache-file` | a model (or `defaults:`) | save live host KV blocks and linear-state checkpoints to PATH on clean unload/shutdown and restore them on next load (local) | off | path | operator | `core/config.cpp:178` |
 
 ### Speculative decoding (drafting)
 

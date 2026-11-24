@@ -29,6 +29,7 @@
 #include "mem/ckpt_store.h"
 #include "mem/parcel.h"
 #include "mem/vram_others.h"   /* Brilliance: other processes on the serving cards */
+#include "mem/kvsnap.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -972,6 +973,16 @@ private:
     bool                          quiet_done_ = false;
     void                          quiet_service();
     std::atomic<bool>             serving_{false};
+    bool                          ever_served_ = false;
+    KvSnapMeta                    kvsnap_meta_{};
+    /* (local) The snapshot on disk is what this engine restored: set when the restore read it, with
+     * the cache's size and session count right after. A save with no request admitted since and
+     * these unchanged (a session release changes them) would write the same file, so it is skipped. */
+    bool                          snap_restored_ = false;
+    int64_t                       snap_blocks_ = 0;
+    int64_t                       snap_sessions_ = 0;
+    void                          kvsnap_load_file();
+    void                          kvsnap_save_file();
     int  fail_loop(int st);
 
     /* This step's scored rows (Request::token_scores): a logits row and the result it fills.

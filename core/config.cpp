@@ -940,6 +940,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_str("--prefix-cache-file", "PATH",
+                "(local) save the live host KV blocks and the linear-state\n"
+                "                                    checkpoints to PATH on a clean unload or shutdown and\n"
+                "                                    restore them on the next load; the file is kept (delta\n"
+                "                                    writes), not deleted. kvsnap owns the file and refuses\n"
+                "                                    to start together with --prefix-cache-save",
+                &Config::prefix_cache_file, "off"),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

@@ -1347,6 +1347,11 @@ struct Config {
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
 
+    /* (local) Save-on-unload / load-on-bringup snapshot file for the host prefix cache and
+     * linear-state checkpoints. Empty is off. kvsnap owns this file; it refuses to start together
+     * with --prefix-cache-save (same cache, two writers). */
+    std::string prefix_cache_file;
+
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.
      *

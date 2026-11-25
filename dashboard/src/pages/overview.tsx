@@ -1,5 +1,6 @@
 // The fleet: what is on each card, what every model is doing, and how that moved over the window.
 import { useCallback, useEffect, useMemo } from "react"
+import { ModelLoad } from "@/components/model-load"
 import { ModelSwitch } from "@/components/model-switch"
 import { Chart, Legend, type Line } from "@/components/chart"
 import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
@@ -110,6 +111,7 @@ export function Overview() {
               <TableHead className="pl-4">Model</TableHead>
               <TableHead>On</TableHead>
               <TableHead>State</TableHead>
+              <TableHead>Action</TableHead>
               {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
               <TableHead>Accelerators</TableHead>
@@ -133,6 +135,7 @@ export function Overview() {
                 </TableCell>
                 <TableCell><ModelSwitch id={m.id} off={!!m.off} /></TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} /></TableCell>
+                <TableCell onClick={(e) => e.stopPropagation()}><ModelLoad id={m.id} state={m.state} doing={m.doing} off={!!m.off} size="xs" /></TableCell>
                 {hasGroups && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (

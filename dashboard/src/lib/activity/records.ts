@@ -39,6 +39,7 @@ export interface RequestRecord {
   pri: number
   tag: string
   lora?: string
+  body: string          // (local) the body store locator, "" when no body was kept
 }
 
 /** GET /history/requests: kept records, oldest first, as columns. */
@@ -118,6 +119,7 @@ export function normalize(o: Record<string, unknown>): RequestRecord {
     audio_s: num(o.audio_s),
     ses: str(o.ses), pri: num(o.pri), tag: str(o.tag),
     lora: typeof o.lora === "string" && o.lora ? o.lora : undefined,
+    body: str(o.body),
   }
 }
 
@@ -158,7 +160,9 @@ export function toEntry(r: RequestRecord, fallbackModel: string): ActivityLogEnt
       prompt_ms: Math.round(r.pms), predicted_ms: Math.round(r.dms), preempted_ms: Math.round(r.prms),
     },
     duration_ms: Math.round(r.ms),
-    has_capture: false,
+    has_capture: r.body !== "",
+    capture_loc: r.body || undefined,
+    capture_rid: r.body ? r.rid : undefined,
     error_msg: r.err || undefined,
     metadata,
   }

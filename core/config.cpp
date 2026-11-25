@@ -731,6 +731,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
+        opt_int("--flex-wait-ms", "N",
+                "how long a running request whose KV growth waits on the\n"
+                "fleet is held, without preempting anyone, before the\n"
+                "shortfall is preemption's to fix; 0 = no wait\n"
+                "(default 60000)", &Config::flex_wait_ms, 0, INT64_MAX),
         opt_int_z("--admit-kv-reserve", "N",
                 "admit a new request only when the KV pool holds its whole\n"
                 "prompt and every running sequence's, each plus N tokens of\n"

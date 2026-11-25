@@ -29,6 +29,13 @@ struct SchedMetricsCommon {
     int64_t claimants_total = 0;
     int64_t claimant_admitted = 0;
     int64_t claimant_gate_blocked = 0;
+    /* --flex-wait-ms (local): running requests held in place because their KV growth waited on
+     * the fleet (one count per wait), waits that ran out and fell back on preemption, the
+     * milliseconds held in waits that ended with the growth, and requests held now (a gauge). */
+    int64_t flex_waits = 0;
+    int64_t flex_wait_timeouts = 0;
+    int64_t flex_wait_ms = 0;
+    int64_t flex_waiting = 0;
     /* --sched-policy throughput, as of the last step: waiting requests aged (past
      * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
      * request has waited (its arrival or its last preemption), in ms. */

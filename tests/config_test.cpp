@@ -714,6 +714,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--preempt-wait-ms", { "5000" } },
         { "--sched-policy", { "throughput" } },
         { "--sched-max-wait-ms", { "120000" } },
+        { "--flex-wait-ms", { "60000" } },
         { "--admit-kv-reserve", { "16384" } },
         { "--admit-backfill-ms", { "60000" } },
         { "--admit-claimant-min-pct", { "25" } },

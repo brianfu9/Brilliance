@@ -310,6 +310,10 @@ public:
             o.queue_pos       = r.queue_pos;
             o.held_s          = r.held_s;
             o.admit_tokens    = r.admit_tokens;
+            o.preempts        = r.preempts;
+            o.preempt_tokens  = r.preempt_tokens;
+            o.resume_cached   = r.resume_cached;
+            o.recomputed      = r.recomputed;
             if (r.queue_pos >= 0) {
                 switch (r.wait_why) {
                     case Scheduler::kWaitKvHold: o.wait = "kv_hold"; break;

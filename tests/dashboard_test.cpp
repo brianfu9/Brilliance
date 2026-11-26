@@ -46,6 +46,20 @@ struct StatsScheduler : FakeScheduler {
         r.prefill_s = 0.20;
         r.decode_tps = 61.0;
         r.lora = "style";   /* Brilliance (upstream defect): the page reads requests.lora */
+        /* (local) The queue view's members, which /stats emits only while they apply (a tag
+         * given, a place in the queue, a hold, an admission need): set here so the page-reads
+         * check sees each one. */
+        r.tag = "t-41";
+        r.priority = 1;
+        r.queue_pos = 0;
+        r.wait = "kv_hold";
+        r.held_s = 1.5;
+        r.admit_tokens = 2048;
+        /* (local) A preemption's cost, emitted only for a request that was preempted. */
+        r.preempts = 1;
+        r.preempt_tokens = 900;
+        r.resume_cached = 896;
+        r.recomputed = 4;
         out->assign(1, r);
         return 1;
     }

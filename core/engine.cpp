@@ -408,10 +408,24 @@ void Engine::flex_service() {
         return;
     }
     KVManager& k0 = ranks_[0]->kv;
-    const int64_t tb = std::max<int64_t>(k0.flex_token_bytes(), 1);
-    const int64_t want = (flex_want_ - xgot + tb - 1) / tb;
+    const int64_t need_kv = flex_want_ - xgot;
     const int64_t floor_loan = k0.flex_floor_loan();
     const int64_t cur = sched_.locked([&] { return k0.loan_tokens(); });
+    /* Size `want` against actual VMem::decommit extents across all ranks with lendable groups so
+     * inward 2 MiB granule rounding never leaves the fleet a few MiB short. */
+    int64_t want = 0;
+    bool any_rank = false;
+    std::vector<bool> active(ranks_.size(), false);
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        bool has = false;
+        const int64_t rw = ranks_[i]->kv.flex_tokens_for_release(cur, need_kv, &has);
+        active[i] = has;
+        if (has) {
+            want = any_rank ? std::max(want, rw) : rw;
+            any_rank = true;
+        }
+    }
+    if (!any_rank) want = k0.flex_tokens_for_release(cur, need_kv);
     /* spare_tokens_peek() reads without decaying short_peak_ across predicate checks. */
     auto room_locked = [&] {
         return std::max<int64_t>(std::min(k0.spare_tokens_peek() - cur, floor_loan - cur), 0);
@@ -482,7 +496,12 @@ void Engine::flex_service() {
         return;
     }
     const int64_t take = std::min(goal, spare);
-    const int64_t before = ranks_[0]->pools.kv().committed();
+    std::vector<int64_t> before(ranks_.size(), 0);
+    bool any_backed_ahead = false;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        before[i] = ranks_[i]->pools.kv().committed();
+        if (take == 0 && ranks_[i]->kv.flex_decommit_bytes(cur) > 0) any_backed_ahead = true;
+    }
     if (take > 0 && sched_.locked([&] { return k0.set_loan(cur + take); }) == RAD_OK) {
         for (size_t i = 1; i < ranks_.size(); ++i) (void)ranks_[i]->kv.set_loan(cur + take);
         for (auto& r : ranks_) {
@@ -492,8 +511,24 @@ void Engine::flex_service() {
                          r->index, rad_strerror(rc), rad_dev_last_error());
         }
         (void)rad_dev_set(ranks_[0]->device);
+    } else if (take == 0 && any_backed_ahead) {
+        for (auto& r : ranks_) {
+            (void)rad_dev_set(r->device);
+            if (const int rc = r->kv.flex_unback_above(cur); rc < 0)
+                RAD_WARN("flex: rank %d could not unback backed-ahead cache above the mark: %s (%s)",
+                         r->index, rad_strerror(rc), rad_dev_last_error());
+        }
+        (void)rad_dev_set(ranks_[0]->device);
     }
-    flex_got_ = xgot + std::max<int64_t>(before - ranks_[0]->pools.kv().committed(), 0);
+    int64_t kv_got = 0;
+    bool got_init = false;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        if (any_rank && !active[i]) continue;
+        const int64_t d = std::max<int64_t>(before[i] - ranks_[i]->pools.kv().committed(), 0);
+        kv_got = got_init ? std::min(kv_got, d) : d;
+        got_init = true;
+    }
+    flex_got_ = xgot + kv_got;
     RAD_INFO("flex: asked for %s, the cache could give %lld of %lld tokens, gave back %s",
              humanb(flex_want_).c_str(), (long long)take, (long long)want, humanb(flex_got_).c_str());
     flex_done_ = true;

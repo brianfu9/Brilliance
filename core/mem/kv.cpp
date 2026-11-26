@@ -1136,6 +1136,48 @@ int KVManager::flex_unback_above(int64_t loan) {
     return flex_span(0, loan, false);
 }
 
+int64_t KVManager::flex_decommit_bytes(int64_t loan) const {
+    if (!pool_ || !pool_->elastic()) return 0;
+    int64_t total = 0;
+    for (size_t i = 0; i < plans_.size(); ++i) {
+        const KVGroupPlan& p = plans_[i];
+        if (!lendable(p.index) || p.zero || !p.base) continue;
+        const int64_t lo = p.n_blocks - lent_blocks(i, loan);
+        const int64_t hi = p.n_blocks;
+        if (hi <= lo) continue;
+        const int64_t lb = p.layer_bytes_per_block(), stride = p.layer_stride();
+        const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
+        for (int64_t l = 0; l < layers; ++l) {
+            const int64_t off = p.pool_offset + l * stride + lo * lb;
+            total += pool_->decommit_bytes(off, (hi - lo) * lb);
+        }
+    }
+    return total;
+}
+
+int64_t KVManager::flex_tokens_for_release(int64_t cur_loan, int64_t need_bytes,
+                                           bool* has_lendable) const {
+    bool any = false;
+    for (const auto& p : plans_)
+        if (lendable(p.index) && !p.zero && p.base) { any = true; break; }
+    if (has_lendable) *has_lendable = any;
+    if (need_bytes <= 0) return 0;
+    const int64_t tb = std::max<int64_t>(flex_token_bytes(), 1);
+    const int64_t naive = (need_bytes + tb - 1) / tb;
+    if (!any || !pool_ || !pool_->elastic() || VMem::granularity() <= 0) return naive;
+    if (flex_decommit_bytes(cur_loan) >= need_bytes) return 0;
+    if (cur_loan >= flex_floor_loan_) return naive;
+    if (flex_decommit_bytes(flex_floor_loan_) < need_bytes)
+        return std::max<int64_t>(flex_floor_loan_ - cur_loan, naive);
+    int64_t lo = cur_loan, hi = flex_floor_loan_;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (flex_decommit_bytes(mid) >= need_bytes) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo - cur_loan;
+}
+
 int64_t KVManager::flex_token_bytes() const {
     double b = 0;
     for (const auto& p : plans_)

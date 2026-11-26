@@ -590,6 +590,17 @@ public:
     /* The loan the carve started at: every token past the backed floor is lent to nobody. Giving
      * back never raises the loan above it (a loan of zero leaves the cache every carved token). */
     int64_t flex_floor_loan() const { return flex_floor_loan_; }
+    /* Bytes flex_unback_above(loan) would actually unback from the elastic KV pool right now
+     * (step-loop thread only; 0 on a non-elastic pool). */
+    int64_t flex_decommit_bytes(int64_t loan) const;
+    /* Minimal additional loan tokens above `cur_loan` whose flex_unback_above(cur_loan + n)
+     * actually decommits at least `need_bytes`, accounting for VMem::decommit's inward granule
+     * rounding and any backed-ahead extents. Returns 0 when backed-ahead extents at `cur_loan`
+     * already cover `need_bytes`, and falls back to ceil(need_bytes / flex_token_bytes()) when
+     * non-elastic or when even flex_floor_loan_ cannot cover `need_bytes` (so callers clamp to
+     * floor_loan - cur_loan and keep the full demand for logging). */
+    int64_t flex_tokens_for_release(int64_t cur_loan, int64_t need_bytes,
+                                    bool* has_lendable = nullptr) const;
 
     /* ---------------- preemption by recompute (spec §7.1, §17) ---------------- */
     /* Frees the sequence's blocks and state slots and resets it to zero tokens. A recurrent

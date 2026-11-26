@@ -1281,50 +1281,82 @@ void Fleet::refresh_out(Model& m) {
     m.out = out;
 }
 
-/* Two passes. The experts' flex of any model goes first, whatever its priority: it grew into
- * memory nobody held, and giving it back is an address change for each unit (§6.7). Then the
- * caches' flex of models of no higher priority, as §6.4 orders it. */
+/* Two passes, retried up to kMaxRounds while flex progress is made. The experts' flex of any model
+ * goes first, whatever its priority: it grew into memory nobody held, and giving it back is an
+ * address change for each unit (§6.7). Then the caches' flex of models of no higher priority, as
+ * §6.4 orders it. */
 void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
+    constexpr int     kMaxRounds = 4;
+    constexpr int64_t kRetryPad  = 32 * kMiB;
     auto short_by = [&] {
         int64_t sh = 0;
         for (auto& [c, n] : need) sh = std::max(sh, n - room_on(c));
         return sh;
     };
-    int64_t sh = short_by();
-    for (int pass = 0; pass < 2 && sh > 0; ++pass) {
-        const bool experts = pass == 0;
-        struct Cand { Model* m; int priority; int leases; };
-        std::vector<Cand> c;
-        for (auto& mp : models_) {
-            Model& o = *mp;
-            if (&o == &m || !o.engine || o.parked || !o.resident || o.op.load() != kIdle) continue;
-            if (experts ? o.engine->expert_flex_bytes() <= 0
-                        : o.entry.priority > m.entry.priority || o.engine->flex_bytes() <= 0)
-                continue;
-            if (touches(o.cards, need))
-                c.push_back(Cand{ &o, o.entry.priority, (int)front_.activity(o.entry.name).leases });
+    auto short_for = [&](const Model& o) {
+        int64_t sh = 0;
+        for (int c : o.cards) {
+            const auto it = need.find(c);
+            if (it != need.end()) sh = std::max(sh, it->second - room_on(c));
         }
-        std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) {
-            if (a.priority != b.priority) return a.priority < b.priority;
-            return a.leases < b.leases;
-        });
-        for (const Cand& item : c) {
-            Model* o = item.m;
-            if (sh <= 0) break;
-            const bool preempt = !experts && o->entry.priority < m.entry.priority;
-            const int64_t got = o->engine->flex_release(sh, preempt, 10000, /*kv=*/!experts);
-            if (got < 0) {
-                RAD_WARN("model %s: flex recall failed; no released memory is credited: %s",
-                         o->entry.name.c_str(), rad_strerror((int)got));
-                continue;
+        return sh;
+    };
+    int64_t sh = short_by();
+    for (int round = 0; round < kMaxRounds && sh > 0; ++round) {
+        bool progress = false;
+        for (int pass = 0; pass < 2 && sh > 0; ++pass) {
+            const bool experts = pass == 0;
+            std::vector<Model*> c;
+            for (auto& mp : models_) {
+                Model& o = *mp;
+                if (&o == &m || o.op.load() != kIdle || !o.engine || o.parked || !o.resident) continue;
+                if (experts ? o.engine->expert_flex_bytes() <= 0
+                            : o.entry.priority > m.entry.priority || o.engine->flex_bytes() <= 0)
+                    continue;
+                if (short_for(o) > 0) c.push_back(&o);
             }
-            if (got > 0)
+            std::sort(c.begin(), c.end(), [&](Model* a, Model* b) {
+                if (a->entry.priority != b->entry.priority) return a->entry.priority < b->entry.priority;
+                return front_.activity(a->entry.name).leases < front_.activity(b->entry.name).leases;
+            });
+            for (Model* o : c) {
+                const int64_t o_sh = short_for(*o);
+                if (o_sh <= 0) continue;
+                std::vector<int> target_cards;
+                std::vector<FlexWaitCard> wait_cards;
+                for (int card : o->cards) {
+                    const auto it = need.find(card);
+                    if (it == need.end()) continue;
+                    target_cards.push_back(card);
+                    wait_cards.push_back({ it->second, free_on(card) });
+                }
+                const int64_t ask = o_sh + (round > 0 ? kRetryPad : 0);
+                const bool preempt = !experts && o->entry.priority < m.entry.priority;
+                const int64_t got = o->engine->flex_release(ask, preempt, 10000, /*kv=*/!experts);
+                if (got < 0) {
+                    RAD_WARN("model %s: flex recall failed; no released memory is credited: %s",
+                             o->entry.name.c_str(), rad_strerror((int)got));
+                    continue;
+                }
+                if (got == 0) continue;
+                progress = true;
                 RAD_INFO("model %s: gave back %s of its %s flex for %s", o->entry.name.c_str(),
                          humanb(got).c_str(), experts ? "experts'" : "cache's", m.entry.name.c_str());
-            for (int i = 0; i < 100 && short_by() > sh - got * 9 / 10; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            sh = short_by();
+                auto now_ms = [] { return (int64_t)(rad_mono_ns() / 1000000ull); };
+                FlexWait wait(std::move(wait_cards), got, now_ms());
+                std::vector<FlexWaitSample> samples(target_cards.size());
+                for (;;) {
+                    for (size_t i = 0; i < target_cards.size(); ++i)
+                        samples[i] = { room_on(target_cards[i]), free_on(target_cards[i]) };
+                    if (wait.done(now_ms(), samples)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                sh = short_by();
+                if (sh <= 0) break;
+            }
         }
+        sh = short_by();
+        if (!progress) break;
     }
 }
 

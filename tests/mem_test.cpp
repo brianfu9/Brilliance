@@ -9635,3 +9635,149 @@ TEST(flex_short_peak_decays_without_a_lending_arbiter) {
     CHECK_EQ(r.calls, 1);
     CHECK(r.last_growth <= 4 + 256);
 }
+
+/* (local) Flex release sizing against VMem::decommit's inward granule rounding:
+ * across 16 attention layers with 2 MiB granules, naive ceil(need / flex_token_bytes) can unback
+ * up to 32 MiB less than asked, which made Fleet::make_room unload qwen27b on a few-MiB shortfall. */
+TEST(flex_tokens_for_release_beats_inward_granule_rounding) {
+    REQUIRE(VMem::supported());
+    const int64_t g = VMem::granularity();
+    REQUIRE(g > 0);
+    constexpr int64_t M = (int64_t)1 << 20;
+
+    Pools pools;
+    KVManager kv;
+    Config cfg = small_config();
+    cfg.vram_kv_mib = 256;
+    cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(configure_pools(pools, cfg), RAD_OK);
+    REQUIRE(pools.kv().elastic());
+
+    /* 16 full-attention layers, block_size=16, 24 KiB/layer/block (non-power-of-2 so layer
+     * offsets and strides do not land on 2 MiB granule boundaries). */
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo gd;
+        gd.name = "kv_attn";
+        gd.decl.kind = RAD_KV_FULL;
+        gd.decl.dtype = RAD_BF16;
+        gd.decl.n_head_kv = 3;
+        gd.decl.head_dim = 128;
+        gd.block_size = 16;
+        for (int32_t l = 0; l < 16; ++l) gd.layers.push_back(l);
+        groups.push_back(gd);
+    }
+
+    kv.set_flex(64 * M);
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    const int64_t floor_loan = kv.flex_floor_loan();
+    REQUIRE(floor_loan > 0);
+
+    /* Grow all the way to loan = 0 (full carve backed). */
+    REQUIRE_EQ(kv.flex_back(floor_loan, 0), RAD_OK);
+    REQUIRE_EQ(kv.set_loan(0), RAD_OK);
+
+    /* Sweep a range of requests covering granule-boundary phases; every single one must decommit
+     * at least `need` bytes and be minimal down to one block. */
+    const int64_t bs = 16;
+    const int64_t tb = kv.flex_token_bytes();
+    bool saw_naive_undershoot = false;
+    for (int64_t need_mib : { 33, 47, 65, 95, 113 }) {
+        const int64_t need = need_mib * M;
+        const int64_t naive = (need + tb - 1) / tb;
+        if (kv.flex_decommit_bytes(naive) < need) saw_naive_undershoot = true;
+
+        bool has = false;
+        const int64_t want = kv.flex_tokens_for_release(0, need, &has);
+        CHECK(has);
+        CHECK(want > 0);
+        CHECK(want <= floor_loan);
+        CHECK(kv.flex_decommit_bytes(want) >= need);
+        if (want >= bs) CHECK(kv.flex_decommit_bytes(want - bs) < need);
+    }
+    CHECK(saw_naive_undershoot);
+
+    /* Verify actual set_loan + flex_unback_above drops committed() by the exact predicted amount,
+     * both from cur=0 and again from a partially grown cur > 0. */
+    for (int64_t need : { 65 * M, 47 * M }) {
+        const int64_t cur = kv.loan_tokens();
+        const int64_t want = kv.flex_tokens_for_release(cur, need);
+        const int64_t predicted = kv.flex_decommit_bytes(cur + want);
+        CHECK(predicted >= need);
+        const int64_t before = pools.kv().committed();
+        REQUIRE_EQ(kv.set_loan(cur + want), RAD_OK);
+        REQUIRE_EQ(kv.flex_unback_above(cur + want), RAD_OK);
+        const int64_t actual = before - pools.kv().committed();
+        CHECK_EQ(actual, predicted);
+        CHECK(actual >= need);
+    }
+}
+
+TEST(flex_tokens_for_release_reclaims_backed_ahead_and_clamps_to_floor) {
+    REQUIRE(VMem::supported());
+    constexpr int64_t M = (int64_t)1 << 20;
+
+    Pools pools;
+    KVManager kv;
+    Config cfg = small_config();
+    cfg.vram_kv_mib = 256;
+    cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(configure_pools(pools, cfg), RAD_OK);
+    REQUIRE(pools.kv().elastic());
+
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo g0;
+        g0.name = "kv_a";
+        g0.decl.kind = RAD_KV_FULL;
+        g0.decl.dtype = RAD_BF16;
+        g0.decl.n_head_kv = 4;
+        g0.decl.head_dim = 128;
+        g0.block_size = 16;
+        for (int32_t l = 0; l < 8; ++l) g0.layers.push_back(l);
+        groups.push_back(g0);
+    }
+    {
+        KVGroupInfo g1;
+        g1.name = "kv_b";
+        g1.decl.kind = RAD_KV_FULL;
+        g1.decl.dtype = RAD_BF16;
+        g1.decl.n_head_kv = 4;
+        g1.decl.head_dim = 128;
+        g1.block_size = 32;
+        for (int32_t l = 8; l < 12; ++l) g1.layers.push_back(l);
+        groups.push_back(g1);
+    }
+
+    kv.set_flex(64 * M);
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    const int64_t floor_loan = kv.flex_floor_loan();
+    REQUIRE(floor_loan > 0);
+
+    /* Back ahead of the live loan (simulating set_fleet_reclaim's 256 MiB ahead commit) without
+     * lowering loan_: flex_tokens_for_release must return 0 when backed-ahead extents suffice,
+     * and flex_unback_above(cur) must actually free them. */
+    const int64_t cur = floor_loan / 2;
+    REQUIRE_EQ(kv.flex_back(floor_loan, 0), RAD_OK);
+    REQUIRE_EQ(kv.set_loan(cur), RAD_OK);
+    const int64_t ahead_bytes = kv.flex_decommit_bytes(cur);
+    REQUIRE(ahead_bytes >= 32 * M);
+    CHECK_EQ(kv.flex_tokens_for_release(cur, 16 * M), 0);
+    const int64_t before = pools.kv().committed();
+    REQUIRE_EQ(kv.flex_unback_above(cur), RAD_OK);
+    CHECK_EQ(before - pools.kv().committed(), ahead_bytes);
+
+    /* Asking for more than what exists above floor_loan returns at least floor_loan - cur so the
+     * caller gives everything down to floor_loan and logs the full demand. */
+    const int64_t huge = 1024 * M;
+    const int64_t want_huge = kv.flex_tokens_for_release(cur, huge);
+    CHECK(want_huge >= floor_loan - cur);
+    const int64_t predicted_floor = kv.flex_decommit_bytes(floor_loan);
+    CHECK(predicted_floor > 0);
+    const int64_t before_floor = pools.kv().committed();
+    REQUIRE_EQ(kv.set_loan(floor_loan), RAD_OK);
+    REQUIRE_EQ(kv.flex_unback_above(floor_loan), RAD_OK);
+    CHECK_EQ(before_floor - pools.kv().committed(), predicted_floor);
+}

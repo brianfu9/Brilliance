@@ -76,4 +76,40 @@ int64_t flex_claim(int64_t need, int64_t want, int64_t kv_fixed, int64_t kv_ceil
                    int64_t kv_one, int64_t max_tokens, int64_t experts, int64_t expert_floor,
                    int64_t kv_min_tokens, int64_t experts_min_mib);
 
+/* Wait-settle state machine after Engine::flex_release() unbacks VRAM (docs/MULTIMODEL.md §6).
+ * Pure arithmetic on timestamps (ms) and per-card room/free snapshots, so it can be unit-tested
+ * deterministically without a card or sleeps. */
+struct FlexWaitCard {
+    int64_t need = 0;     /* bytes the loading model needs on this card */
+    int64_t before = 0;   /* free_on(card) immediately before flex_release */
+};
+
+struct FlexWaitSample {
+    int64_t room = 0;     /* current room_on(card) */
+    int64_t free = 0;     /* current free_on(card) */
+};
+
+class FlexWait {
+public:
+    static constexpr int64_t kProgressMinBytes = (int64_t)2 << 20;  /* 2 MiB: one VMem granule */
+    static constexpr int64_t kPost90QuietMs    = 200;
+    static constexpr int64_t kStallMs          = 1000;
+    static constexpr int64_t kSoftCapMs        = 2000;
+    static constexpr int64_t kHardCapMs        = 4000;
+    static constexpr int64_t kRisingGraceMs    = 500;
+
+    FlexWait(std::vector<FlexWaitCard> cards, int64_t got, int64_t start_ms);
+
+    /* Feed a snapshot at `now_ms` (same card order as constructor). Returns true when waiting
+     * should stop: every card reached its goal, settled past 90% of `got`, stalled, or timed out. */
+    bool done(int64_t now_ms, const std::vector<FlexWaitSample>& samples);
+
+private:
+    std::vector<FlexWaitCard> cards_;
+    std::vector<int64_t>      best_gain_;
+    int64_t                   got_ = 0;
+    int64_t                   start_ms_ = 0;
+    int64_t                   last_progress_ms_ = 0;
+};
+
 }  // namespace rad::fleet

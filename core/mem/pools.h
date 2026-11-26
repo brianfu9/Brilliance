@@ -103,6 +103,8 @@ public:
 
     /* Release the pages. Rounds inward, so a granule with any byte still in use stays backed. */
     int  decommit(int64_t off, int64_t bytes);
+    /* Bytes decommit(off, bytes) would actually unback right now (step-loop thread only). */
+    int64_t decommit_bytes(int64_t off, int64_t bytes) const;
 
     const std::vector<Shortfall>& shortfalls() const { return shortfalls_; }
 

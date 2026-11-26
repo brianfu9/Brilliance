@@ -932,4 +932,61 @@ TEST(scheduler_max_in_flight_is_parsed_and_bounded) {
         "    model: /tmp/m.gguf\n"));
 }
 
+/* (local) FlexWait settle policy after Engine::flex_release() (core/fleet/policy.h). */
+TEST(flex_wait_handles_settle_jitter_stall_and_multicard) {
+    constexpr int64_t M = (int64_t)1 << 20;
+    const int64_t got = 2500 * M;
+
+    /* 1. Immediate 100% (synchronous decommit): exits at t=0 without sleeping. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M } }, got, 1000);
+        CHECK(w.done(1000, { { 3000 * M, 3000 * M } }));
+    }
+
+    /* 2. Slow rise past 90% all the way to 100%: must NOT stop early at 90% while still rising. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M } }, got, 0);
+        CHECK(!w.done(50,  { { 2750 * M, 2750 * M } }));  /* 90% = 2250 MiB gain */
+        CHECK(!w.done(150, { { 2850 * M, 2850 * M } }));  /* 94% gain, still rising */
+        CHECK(!w.done(250, { { 2950 * M, 2950 * M } }));  /* 98% gain, still rising */
+        CHECK( w.done(350, { { 3000 * M, 3000 * M } }));  /* 100% met */
+    }
+
+    /* 3. 92% landed + 200 ms quiet (e.g. DWM stole a few MiB): exits after kPost90QuietMs. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M } }, got, 0);
+        CHECK(!w.done(50,  { { 2800 * M, 2800 * M } }));  /* 92% = 2300 MiB gain */
+        CHECK(!w.done(240, { { 2800 * M, 2800 * M } }));  /* 190 ms quiet */
+        CHECK( w.done(250, { { 2800 * M, 2800 * M } }));  /* 200 ms quiet -> exit for retry */
+    }
+
+    /* 4. 80% landed + 1000 ms stall (>10% external VRAM drop): exits at kStallMs, not 2-4 s. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M } }, got, 0);
+        CHECK(!w.done(50,   { { 2500 * M, 2500 * M } })); /* 80% = 2000 MiB gain */
+        CHECK(!w.done(1040, { { 2500 * M, 2500 * M } })); /* 990 ms quiet */
+        CHECK( w.done(1050, { { 2500 * M, 2500 * M } })); /* 1000 ms stall -> exit for retry */
+    }
+
+    /* 5. Slow rising WDDM flush > 2 s: stays past kSoftCapMs while rising, stops at kHardCapMs. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M } }, got, 0);
+        int64_t g = 0;
+        for (int64_t t = 200; t < 3800; t += 200) {
+            g += 100 * M;                                 /* steady rise below 90% */
+            CHECK(!w.done(t, { { 500 * M + g, 500 * M + g } }));
+        }
+        CHECK(w.done(4000, { { 500 * M + g, 500 * M + g } }));
+    }
+
+    /* 6. Multi-card target: waits until BOTH cards satisfy their target; got<=0 exits at once. */
+    {
+        fleet::FlexWait w({ { 3000 * M, 500 * M }, { 3000 * M, 500 * M } }, got, 0);
+        CHECK(!w.done(50,  { { 3000 * M, 3000 * M }, { 2500 * M, 2500 * M } }));
+        CHECK( w.done(100, { { 3000 * M, 3000 * M }, { 3000 * M, 3000 * M } }));
+        fleet::FlexWait zero({ { 3000 * M, 500 * M } }, 0, 0);
+        CHECK(zero.done(0, { { 500 * M, 500 * M } }));
+    }
+}
+
 RAD_TEST_MAIN()

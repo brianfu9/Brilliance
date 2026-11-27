@@ -17,6 +17,7 @@
 #include "rad_test.h"
 
 #include "build/rad_build.h"
+#include "format/encoding.h"
 #include "lora/declare.h"
 #include "lora/lora.h"
 #include "lora/slots.h"
@@ -1519,6 +1520,136 @@ TEST(a_matching_published_combination_wins_over_a_full_slot_table) {
     std::shared_ptr<void> missing;
     CHECK_EQ(table.acquire("different", &slot, &uid, &missing, &all_held), RAD_E_NOTFOUND);
     CHECK(all_held);
+}
+
+/* A rotated generator weight (w5a8i8 group=128 or i8a8h group=256) pre-rotates lora_A by
+ * H_128 / 128 at pack time so the rotated projection matches an unrotated reference, while
+ * any other FWHT block size fails op_is_site, build_sites and lora_declare loudly (H2 guard). */
+TEST(w5a8i8_rotated_projection_with_prerotated_lora_a_matches_unrotated_reference) {
+    constexpr int64_t N = 128, K = 256, R = 4;
+    const std::string dit_src = "transformer.transformer_blocks.0.ff.net.2";
+    const std::string ref_src = "transformer.token_refiner.refiner_blocks.0.attn.to_q";
+    const lora::TargetSet all_targets{ "*" };
+    auto make_prog = [&](const char* dit_transform) -> std::unique_ptr<Builder> {
+        RadModelMeta meta = llama_meta();
+        meta.arch_id = "minimaxh3";
+        const RadBuildCtx ctx = ctx_for(0, 1);
+        auto out_b = std::make_unique<Builder>(empty_registry(), meta, ctx);
+        out_b->program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+        out_b->program().lora_roots.push_back({ "transformer.", { "" } });
+        out_b->set_sources([=](const std::string& name, const Program&, WeightSource* out) {
+            if (name == "dit.0.ffn_down.weight") {
+                out->enc = rad_enc_affine(RAD_U5, RAD_F16, 1, 128);
+                rad_enc_add_plane(&out->enc, "zero", RAD_U8, 1, 128);
+                rad_enc_copy_str(out->enc.transform, dit_transform);
+                out->rank = 2; out->shape[0] = N; out->shape[1] = K;
+                return (int)RAD_OK;
+            }
+            if (name == "ref.0.attn_qkv.weight") {
+                out->enc = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+                rad_enc_add_plane(&out->enc, "scale.1", RAD_BF16, 1, 0);
+                rad_enc_copy_str(out->enc.transform, "fwht128");
+                out->rank = 2; out->shape[0] = N; out->shape[1] = K;
+                return (int)RAD_OK;
+            }
+            return (int)RAD_E_NOTFOUND;
+        });
+        AR::map_copy(out_b.get(), "dit.0.ffn_down.weight", (dit_src + ".weight").c_str());
+        AR::map_copy(out_b.get(), "ref.0.attn_qkv.weight", (ref_src + ".weight").c_str());
+        RadWeightDecl dd{};
+        dd.dtype = RAD_U5; dd.rank = 2; dd.shape[0] = N; dd.shape[1] = K;
+        dd.access = RAD_ACCESS_PER_TOKEN; dd.shard = RAD_SHARD_NONE; dd.group = AR::grp_layer(0);
+        const rad_weight wd = rad_decl_weight(out_b.get(), "dit.0.ffn_down.weight", &dd);
+        RadWeightDecl dr = dd;
+        dr.dtype = RAD_I8;
+        const rad_weight wr = rad_decl_weight(out_b.get(), "ref.0.attn_qkv.weight", &dr);
+        if (!wd || !wr) return nullptr;
+        push_op(*out_b, gemm_op("gemm_nt_q", N, K, "w5a8i8", 1, 64, { wd, wd }, { 2, 3 }, true));
+        OpInfo rop = gemm_op("gemm_nt_q", N, K, "i8a8h", 1, 64, { wr, wr }, { 2, 3 }, false);
+        rop.base.set_i("group", 256);
+        push_op(*out_b, rop);
+        return out_b;
+    };
+
+    auto b = make_prog("fwht128");
+    REQUIRE(b != nullptr);
+    std::vector<lora::Site> sites;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b->program(), all_targets, 16, &sites, &err), RAD_OK);
+    REQUIRE_EQ(sites.size(), (size_t)2);
+    CHECK(sites[0].fwht128_input);
+    CHECK(sites[1].fwht128_input);
+
+    Adapter ad;
+    ad.mods = {
+        { dit_src, R, N, K, "F32", "BF16", 71, false, 2.0f },
+        { ref_src, R, N, K, "BF16", "BF16", 72, false, 2.0f },
+    };
+    write_adapter(&ad, "h3_w5a8i8", base_cfg(R, 8.0, { "ff.net.2", "to_q" }));
+    lora::AdapterInfo info;
+    std::vector<lora::PackedSite> packed;
+    REQUIRE_EQ(lora::load_adapter(ad.dir, sites, 16, &info, &packed, &err), RAD_OK);
+    REQUIRE_EQ(lora::check_placed({ info }, &err, &b->program(), &all_targets), RAD_OK);
+
+    const lora::Site* dit_site = nullptr;
+    for (const lora::Site& s : sites)
+        if (s.weight == "dit.0.ffn_down.weight") dit_site = &s;
+    REQUIRE(dit_site != nullptr);
+    const lora::PackedSite& pk = packed[(size_t)dit_site->pool];
+    CHECK(!pk.empty);
+
+    /* Unrotated base weight W and input x, plus their H_128-rotated counterparts. */
+    std::vector<float> W_plain((size_t)(N * K)), W_rot((size_t)(N * K));
+    std::vector<float> x_plain((size_t)K), x_rot((size_t)K);
+    for (int64_t k = 0; k < K; ++k) x_plain[(size_t)k] = val(901, (uint64_t)k);
+    x_rot = x_plain;
+    for (int64_t g = 0; g < K; g += 128) fwht_inplace(x_rot.data() + g, 128);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k) W_plain[(size_t)(n * K + k)] = val(902, (uint64_t)(n * K + k));
+        std::vector<float> row(W_plain.begin() + n * K, W_plain.begin() + (n + 1) * K);
+        for (int64_t g = 0; g < K; g += 128) fwht_inplace(row.data() + g, 128);
+        for (int64_t k = 0; k < K; ++k) W_rot[(size_t)(n * K + k)] = row[(size_t)k] / 128.0f;
+    }
+
+    const std::vector<double> delta_ref = module_delta(ad.mods[0]);
+    for (int64_t n = 0; n < N; ++n) {
+        double base_unrot = 0.0, d_unrot = 0.0, base_rot = 0.0, d_rot = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+            base_unrot += (double)W_plain[(size_t)(n * K + k)] * x_plain[(size_t)k];
+            d_unrot += delta_ref[(size_t)(n * K + k)] * x_plain[(size_t)k];
+            base_rot += (double)W_rot[(size_t)(n * K + k)] * x_rot[(size_t)k];
+        }
+        for (int64_t j = 0; j < R; ++j) {
+            double dot_a = 0.0;
+            for (int64_t k = 0; k < K; ++k)
+                dot_a += (double)rad_bf16_to_f32(pk.a[(size_t)(j * K + k)]) * x_rot[(size_t)k];
+            d_rot += (double)rad_bf16_to_f32(pk.b[(size_t)(n * dit_site->R + j)]) * dot_a;
+        }
+        d_rot *= (double)pk.scale[(size_t)n];
+        CHECK_NEAR(base_rot + d_rot, base_unrot + d_unrot, 0.02);
+    }
+
+    LoraConfig cfg;
+    cfg.max_loras = 1;
+    LoraDeclare ok_decl{ &cfg, all_targets, nullptr };
+    auto dec_ok = make_prog("fwht128");
+    REQUIRE(dec_ok != nullptr);
+    CHECK_OK(lora_declare(*dec_ok, ok_decl));
+
+    /* H2 guard: any FWHT width != 128 on w5a8i8 must refuse site selection, build_sites and declare. */
+    for (const char* bad_fw : { "fwht64", "fwht256" }) {
+        auto bad_b = make_prog(bad_fw);
+        REQUIRE(bad_b != nullptr);
+        CHECK(!lora::op_is_site(bad_b->program(), bad_b->program().ops[1], nullptr, nullptr));
+        std::vector<lora::Site> bad_sites;
+        CHECK_EQ(lora::build_sites(bad_b->program(), all_targets, 16, &bad_sites, &err),
+                 (int)RAD_E_UNSUPPORTED);
+        CHECK(has(err, "fwht128"));
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = lora_declare(*bad_b, ok_decl); });
+        CHECK_EQ(st, (int)RAD_E_UNSUPPORTED);
+        CHECK(has(log, "fwht128"));
+    }
 }
 
 RAD_TEST_MAIN()

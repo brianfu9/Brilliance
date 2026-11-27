@@ -11,7 +11,9 @@
 #include "rad_test.h"
 
 #include "build/rad_build.h"
+#include "format/encoding.h"
 #include "lora/adapter.h"
+#include "lora/declare.h"
 #include "lora/lora.h"
 #include "plugin/registry.h"
 #include "rad_plugin.h"
@@ -1080,6 +1082,91 @@ TEST(strict_validation_rejects_an_unwired_resolved_reader_even_when_a_pool_was_p
     // A row mixer has no GEMM pool: only an eligible all-rank replacement can satisfy it.
     CHECK_EQ(lora::check_generator_placement({absent, absent}, {complete,no_requirement},
                                             {"transformer.test"}, &why), RAD_OK);
+}
+
+TEST(w5a8i8_and_iq8r_rotated_generators_pack_lora_and_refuse_other_fwht) {
+    const std::string path = new_dir("genlora-w5a8i8") + "/one.safetensors";
+    const std::string block = "transformer.transformer_blocks.0.";
+    const TW o_a = tensor(block + "attn.to_out.0.lora_A.weight", "F32", {1, kQ}, 81);
+    const TW o_b = tensor(block + "attn.to_out.0.lora_B.weight", "BF16", {kD, 1}, 82);
+    const TW dn_a = tensor(block + "ff.net.2.lora_A.weight", "F32", {1, kF}, 83);
+    const TW dn_b = tensor(block + "ff.net.2.lora_B.weight", "BF16", {kD, 1}, 84);
+    write_st(path, {o_a, o_b, dn_a, dn_b});
+    auto adapter = std::make_shared<lora::AdapterFile>();
+    std::string err;
+    REQUIRE_EQ(adapter->open(path, &err), RAD_OK);
+
+    Program program;
+    std::map<std::string, Truth> truth;
+    REQUIRE_EQ(build_gen(0, 1, &program, &truth), RAD_OK);
+    for (OpInfo& op : program.ops) {
+        if (op.op != "gemm_nt_q") continue;
+        WeightInfo& w = program.weights[op.weights[0]];
+        if (w.name != "dit.0.o.weight" && w.name != "dit.0.down.weight") continue;
+        const bool u5 = w.name == "dit.0.down.weight";
+        w.enc_known = true;
+        rad_enc_clear(&w.enc);
+        rad_enc_copy_str(w.enc.scheme, "affine");
+        rad_enc_copy_str(w.enc.transform, "fwht128");
+        if (u5) {
+            rad_enc_add_plane(&w.enc, "codes", RAD_U5, 1, 1);
+            rad_enc_add_plane(&w.enc, "scale", RAD_F16, 1, 128);
+            rad_enc_add_plane(&w.enc, "zero", RAD_U8, 1, 128);
+            op.base.set_s("dtype", "w5a8i8");
+            op.base.set_i("group", 256);
+            CHECK(!lora::op_is_site(program, op, nullptr, nullptr));
+            op.base.set_i("group", 128);
+            CHECK(lora::op_is_site(program, op, nullptr, nullptr));
+        } else {
+            rad_enc_add_plane(&w.enc, "codes", RAD_I8, 1, 1);
+            rad_enc_add_plane(&w.enc, "scale", RAD_U8, 1, 256);
+            rad_enc_add_plane(&w.enc, "scale.1", RAD_BF16, 1, 0);
+            op.base.set_s("dtype", "i8a8h");
+            op.base.set_i("group", 256);
+            CHECK(lora::op_is_site(program, op, nullptr, nullptr));
+        }
+    }
+    std::vector<lora::Site> sites;
+    REQUIRE_EQ(lora::build_sites(program, {"*"}, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap keys(program, sites);
+    std::map<std::string, lora::Composite> modules;
+    lora::ComposeReport report;
+    REQUIRE_EQ(lora::compose(keys, {{"one", adapter, 1.0}}, 16, &modules, &report, &err), RAD_OK);
+    CHECK_EQ(report.exact, 2);
+    lora::AdapterInfo info;
+    std::vector<lora::PackedSite> packed;
+    REQUIRE_EQ(lora::pack_modules(sites, 16, lora::as_modules(modules, keys), &info,
+                                  &packed, &err, /*compact=*/true), RAD_OK);
+    for (const lora::Site& site : sites) {
+        if (site.weight != "dit.0.down.weight") continue;
+        REQUIRE(site.fwht128_input);
+        const auto& slot = packed[(size_t)site.pool];
+        std::vector<float> x((size_t)site.K_r), x_rot;
+        for (int64_t k = 0; k < site.K_r; ++k) x[(size_t)k] = val(95, (uint64_t)k);
+        x_rot = x;
+        for (int64_t g = 0; g < site.K_r; g += 128) fwht_inplace(x_rot.data() + g, 128);
+        for (int64_t y = 0; y < site.N_r; ++y) {
+            double ref = 0.0, rot = 0.0;
+            double dot_a = 0.0, dot_rot = 0.0;
+            for (int64_t k = 0; k < site.K_r; ++k) {
+                dot_a += (double)dn_a.v[(size_t)k] * x[(size_t)k];
+                dot_rot += (double)rad_bf16_to_f32(slot.a[(size_t)k]) * x_rot[(size_t)k];
+            }
+            ref = (double)dn_b.v[(size_t)y] * dot_a;
+            rot = (double)rad_bf16_to_f32(slot.b[(size_t)(y * site.R)]) * dot_rot * slot.scale[(size_t)y];
+            CHECK_NEAR(rot, ref, 0.02);
+        }
+    }
+
+    /* H2 guard: changing w5a8i8 weight to fwht256 fails build_sites loudly. */
+    for (OpInfo& op : program.ops) {
+        if (op.op == "gemm_nt_q" && program.weights[op.weights[0]].name == "dit.0.down.weight") {
+            std::strcpy(program.weights[op.weights[0]].enc.transform, "fwht256");
+            CHECK(!lora::op_is_site(program, op, nullptr, nullptr));
+        }
+    }
+    CHECK_EQ(lora::build_sites(program, {"*"}, 16, &sites, &err), (int)RAD_E_UNSUPPORTED);
+    CHECK(err.find("fwht128") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

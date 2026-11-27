@@ -1258,13 +1258,16 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(m.dit[0].down.probe(b, nm, g, nm.f("dit.blk.0.ffn_down"),
                                      { nm.ckpt("transformer.transformer_blocks.0.ff.net.2.weight") }));
     m.dit_i8 = m.dit[0].down.probed_i8;
-    // Rotated W4A8 consumes the same 128-column int8 activation groups as W8A8,
+    // Rotated W4A8/W5A8/i8a8h consumes the same 128/256-column int8 activation groups,
     // after applying the weight's Hadamard basis to its inputs.
     RadEncoding dit_encoding{};
     const bool dit_rotated = weight_enc(b, nm.f("dit.blk.0.ffn_down.weight"), &dit_encoding) &&
-                             linear_is_wnh(dit_encoding);
-    if (dit_rotated && !rad_op_declared(b, "rms_mod_had_quant_i8g")) {
-        fprintf(stderr, "radiance: minimaxh3: rotated W4A8 requires rms_mod_had_quant_i8g\n");
+                             (linear_is_w8h(dit_encoding) || linear_is_wnh(dit_encoding));
+    const int64_t dit_g8 = dit_rotated ? linear_w8h_group(dit_encoding) : (int64_t)RAD_SCALE_GROUP;
+    if (dit_rotated && (!rad_op_declared(b, "rms_mod_had_quant_i8g") ||
+                        !rad_op_declared(b, "had_quant_act_i8g"))) {
+        fprintf(stderr, "radiance: minimaxh3: rotated DiT requires rms_mod_had_quant_i8g and "
+                        "had_quant_act_i8g\n");
         return RAD_E_UNSUPPORTED;
     }
     m.op_text = rw(b, RAD_OP(b, "lane_gather",
@@ -1283,7 +1286,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return RAD_E_INVAL;
 
     /* ---- the blocks */
-    RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "dit.hm", D, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "dit.hm", D, 0, m.dit_i8, !m.dit_i8, dit_g8));
     /* rms_mod_quant_i8 writes a_hm's int8 codes, as rms_mod_quant_fp8 writes its E4M3 ones. */
     m.a_hm.q8_fed = m.dit_i8;
     m.a_hm.q8_rot = dit_rotated;
@@ -1303,7 +1306,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_v8 = decl_b(b, nm.f("dit.v8"), RAD_F8E4M3, { T, qd });
     m.b_vs = decl_b(b, nm.f("dit.vs"), RAD_F32, { qd });
     m.a_attn.x = decl_b(b, nm.f("dit.attn"), RAD_BF16, { T, qd });
-    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "dit.attn", qd, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "dit.attn", qd, 0, m.dit_i8, !m.dit_i8, dit_g8));
     /* q_attn writes the int8 codes the output projection reads. */
     m.a_attn.q8_fed = m.dit_i8;
     m.a_attn.q8_rot = dit_rotated;
@@ -1312,7 +1315,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     if (g.world > 1) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ao));
     m.b_gu = decl_b(b, nm.f("dit.gate_up"), RAD_BF16, { T, 2 * g.n_ff });
     m.a_ffn.x = decl_b(b, nm.f("dit.ffn"), RAD_BF16, { T, g.n_ff });
-    RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "dit.ffn", g.n_ff, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "dit.ffn", g.n_ff, 0, m.dit_i8, !m.dit_i8, dit_g8));
     const char* sections = nm.f("%lld %lld %lld", (long long)rf, (long long)rf, (long long)rf);
     const int64_t ff_all = g.n_ff_all;
 
@@ -1323,7 +1326,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                          : m.dit_i8 ? "rms_mod_quant_i8" : "rms_mod_quant_fp8";
         rad_op op = RAD_OP(b, norm,
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
-                                      RAD_INT("group", RAD_SCALE_GROUP),
+                                      RAD_INT("group", dit_g8),
                                       RAD_INT("gated", gated ? 1 : 0), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(w));
         if (!op) return op;
@@ -3482,7 +3485,7 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     const RadOperand pos = praw2(V->pos, RAD_F32, 3, R);
     /* Chunk k of block l's six, for every group: on rank k / (6 / world), at its column. */
-    const int64_t per = 6 / g.world, nD = D / RAD_SCALE_GROUP;
+    const int64_t per = 6 / g.world, nD = D / m.a_hm.cg();
     auto mod = [&](int64_t l, int k, int chunks) {
         const int64_t r = k / per;
         return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs, m.Ws, (k % per) * D, chunks * D,

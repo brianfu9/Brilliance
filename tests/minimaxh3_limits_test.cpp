@@ -436,6 +436,55 @@ TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
         }
 }
 
+/* Matches minimax-h3-u5-curve.recipe: te & dit use u5 zero=u8 group=128 scale=f16 / fwht128
+ * (w5a8i8), and ref uses i8 group=256 scale=u8 scale2=bf16 / fwht128 (i8a8h). */
+TEST(h3_u5_curve_recipe_declares_w5a8i8_dit_with_i8a8h_refiner) {
+    auto meta = h3_fixture();
+    auto u5_enc = rad_enc_affine(RAD_U5, RAD_F16, 1, 128);
+    rad_enc_copy_str(u5_enc.transform, "fwht128");
+    rad_enc_add_plane(&u5_enc, "zero", RAD_U8, 1, 128);
+    auto iq8r_enc = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_copy_str(iq8r_enc.transform, "fwht128");
+    rad_enc_add_plane(&iq8r_enc, "scale.1", RAD_BF16, 1, 0);
+
+    for (const bool supported : {true, false}) {
+        RadBuilder builder;
+        builder.encs.push_back({"te.blk.", u5_enc});
+        builder.encs.push_back({"ref.blk.", iq8r_enc});
+        builder.encs.push_back({"dit.blk.", u5_enc});
+        builder.encs.push_back({"venc.cin.weight", rad_enc_plain(RAD_F32)});
+        if (!supported) builder.undeclared.insert("had_quant_act_i8g");
+        auto ctx = build_ctx(0, 1);
+        ctx.max_tok = 1000000;
+        const int rc = minimaxh3::declare(&builder, meta.meta(), &ctx);
+        /* Without the rotating quantizer the first rotated linear refuses: the text encoder's
+         * (RAD_E_INVAL) or the DiT's (RAD_E_UNSUPPORTED). Either way the model does not load. */
+        if (!supported) { CHECK(rc != RAD_OK); continue; }
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK(model.te_i8);
+        CHECK_EQ(model.te_g8, 128);
+        CHECK(model.ref_i8);
+        CHECK_EQ(model.ref_g8, 256);
+        CHECK(model.dit_i8);
+        CHECK(model.a_hm.q8_rot);
+        CHECK(model.a_attn.q8_rot);
+        const auto* te_gemm = builder.op_of(model.te[0].qkv.op);
+        const auto* ref_gemm = builder.op_of(model.rb[0].qkv.op);
+        const auto* dit_gemm = builder.op_of(model.dit[0].down.op);
+        REQUIRE(te_gemm && ref_gemm && dit_gemm);
+        CHECK_EQ(pstr(te_gemm, "dtype"), std::string("w5a8i8"));
+        CHECK_EQ(pint(te_gemm, "group"), 128);
+        CHECK_EQ(pstr(ref_gemm, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(ref_gemm, "group"), 256);
+        CHECK_EQ(pstr(dit_gemm, "dtype"), std::string("w5a8i8"));
+        CHECK_EQ(pint(dit_gemm, "group"), 128);
+        int mod_rot = 0;
+        for (const auto& op : builder.ops) mod_rot += op.op == "rms_mod_had_quant_i8g";
+        CHECK(mod_rot > 0);
+    }
+}
+
 /* Reference clips and pictures use the same device encoder graph on every rank. */
 TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
     for (bool same_final_width : {false, true}) {

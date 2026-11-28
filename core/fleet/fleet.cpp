@@ -1513,7 +1513,14 @@ bool Fleet::in_quantum(const Model& m, const server::Front::Activity& a, uint64_
 bool Fleet::swap_held(const Model& m, const server::Front::Activity& a, const Model* waiter, uint64_t now) const {
     if (in_quantum(m, a, now)) return true;
     if (fc_.swap_hold_ms <= 0 || !waiter || m.parked || !m.resident || !m.engine || m.kept()) return false;   /* Brilliance: kept(), a held model as a pinned one */
-    if (a.leases <= 0 && a.waiting <= 0) return false;
+    if (a.leases <= 0 && a.waiting <= 0) {
+        /* (local) idle-grace: between two requests of one session a model has none open. It keeps its
+         * cards this long after its last request ended, inside the same swap-hold bound, so a swap
+         * does not fall in the gap and cost a reload for every turn. */
+        if (fc_.idle_grace_ms <= 0 || !a.last_used_ns || now <= a.last_used_ns ||
+            now - a.last_used_ns >= (uint64_t)fc_.idle_grace_ms * 1000000ull)
+            return false;
+    }
     /* `since == 0` occurs during card selection (choose_cards) before a load wait begins;
      * `since > now` handles a clock started after `now` was captured. */
     const uint64_t since = waiter->wait_since_ns.load(std::memory_order_relaxed);

@@ -674,6 +674,14 @@ waiting model's wait. Once the busy model goes idle or the waiter reaches `swap-
 proceeds as usual and drains active requests up to `drain-timeout`; `load-timeout` still bounds the
 waiting request.
 
+(local) `scheduler.swap-hold` lengthens that hold: a model with requests open or queued keeps its cards up
+to that long into the waiter's wait. It binds an exclusive-group partner too: the group still sends the
+partner away, but only once it has no work or the hold has run out (`plan_room` refuses a forced victim
+that is `keep` or `pin`, and the waiter waits as for any model inside its quantum).
+`scheduler.idle-grace` extends the hold into the gaps of a session: a model keeps its cards that long
+after its last request ended (inside swap-hold), so a swap does not fall between two turns and cost a
+reload for each. Both are off at 0.
+
 A demand whose room is held by something passing (another model's load, restore or park, reserved
 room, a model inside its quantum or `swap-hold`) waits for it rather than failing every request
 queued for it. A grant that waits releases the bring-up lock meanwhile, and reserves its room in the

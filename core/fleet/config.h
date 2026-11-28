@@ -132,6 +132,9 @@ struct FleetConfig {
      * until it has no open or queued requests, bounded by this duration into the waiting model's
      * wait (after which eviction drains it via drain-timeout). 0: the quantum alone (default). */
     int64_t swap_hold_ms     = 0;
+    /* (local) idle-grace: a model keeps its cards this long after its last request ended, while another
+     * model waits for them and swap-hold is set (the gaps between the turns of one session). 0: off. */
+    int64_t idle_grace_ms    = 0;
     int64_t keepalive_ms     = 10000;
     /* A device that has advanced nothing for this long ends the process, so a restart policy can
      * bring the server back (dev_stuck_exit_ms); 0 never. */

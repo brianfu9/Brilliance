@@ -589,13 +589,14 @@ int Reader::read_scheduler(const Item& sec, FleetConfig* out) {
         if      (k == "load-timeout")  s = duration(it, &out->load_timeout_ms);
         else if (k == "drain-timeout") s = duration(it, &out->drain_timeout_ms);
         else if (k == "swap-hold")     s = duration(it, &out->swap_hold_ms);
+        else if (k == "idle-grace")    s = duration(it, &out->idle_grace_ms);
         else if (k == "keepalive")     s = duration(it, &out->keepalive_ms);
         else if (k == "stuck-exit")    s = duration(it, &out->stuck_exit_ms);
         else if (k == "warm-up")       s = boolean(it, &out->warm_up);
         else if (k == "max-in-flight") s = integer(it, 1, 4096, &out->max_in_flight);
         else {
             return fail(it.node, "scheduler." + k + " is not a scheduler key" +
-                                 suggest(k, { "load-timeout", "drain-timeout", "swap-hold", "keepalive",
+                                 suggest(k, { "load-timeout", "drain-timeout", "swap-hold", "idle-grace", "keepalive",
                                               "stuck-exit", "warm-up", "max-in-flight" }));
         }
         if (s < 0) return s;
@@ -1131,6 +1132,8 @@ void print_reference(FILE* to) {
         "  drain-timeout: DURATION              how long a model being evicted may finish requests (30s)\n"
         "  swap-hold: DURATION                  a busy model is kept until idle before a swap, up to this long\n"
         "                                       into the waiting model's wait (below load-timeout; 0: quantum alone)\n"
+        "  idle-grace: DURATION                 a model keeps its cards this long after its last request, inside\n"
+        "                                       swap-hold, so a swap misses the gaps between turns (0: off)\n"
         "  keepalive: DURATION                  SSE comment interval while a request waits (10s)\n"
         "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"

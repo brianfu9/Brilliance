@@ -206,8 +206,8 @@ scheduler:
 | `server:` | `host`, `port`, `api-key`, `api-key-env`, `allow-host`, `trusted-proxy`, `http-threads`, `read-timeout`, `write-timeout`, `keep-alive-timeout`, `max-body-mib`, `retry-after`, `no-cors`, `live`, `log` (`info`/`debug`/`trace`), `radiance-home`, `kernels`, `download-dir`, `proceed-with-incompatible-configuration`, `debug-accept-reference-kernels` |
 | `cards:` | `all` or a list of card indices. A fleet serves one card architecture: the first card listed (here, else by the first model that lists `cards`) chooses it, so a machine whose card 0 is an RDNA3 card serves on its RDNA4 cards when those are listed; `all` is the discrete cards of card 0's architecture |
 | `memory:` | `gpu-headroom-mib`, `gpu-memory-mib` (per card), `card-headroom-mib` (`{CARD: MiB}`, a card's own reserve), `host-mib`, `host-headroom-mib`, `disk-tier`, `pinned-numa-node`, `queue-reserve` (1-24, default 8: the HW queues a card keeps ready, §7.1) |
-| `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `keepalive`, `stuck-exit`, `warm-up` |
-| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park`, `cards`. An entry may instead carry `pool` and no model source (a virtual id, §8.5): it then takes only `aliases` beside it, and `pool` may not appear in `defaults:` |
+| `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `idle-grace`, `preempt-drain`, `keepalive`, `stuck-exit`, `warm-up` |
+| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `pool`, `priority`, `pin`, `preempts`, `ttl`, `flex`, `park`, `cards`. An entry may instead carry `pool` and no model source (a virtual id, §8.5): it then takes only `aliases` beside it, and `pool` may not appear in `defaults:` |
 | `groups:` | `together` / `exclusive` lists |
 
 A key at the wrong level is refused with the level it belongs to. An unknown key is refused with
@@ -298,6 +298,11 @@ LoRA adapters are addressed `base:adapter`. `/v1/load_lora_adapter` takes `base`
 - `/stats`, `/sessions` and the dashboard take `?model=`; the dashboard grows a fleet page.
 - `/admin/models/NAME/{load,park,unload,pin,unpin}`, `/admin/reload`. The commands address
   members: a virtual id is refused with its member list (§8.5).
+- (local) The routes that send a model away (`/admin/models/NAME/{unload,park,off}`, `/admin/pause`,
+  and the llama-swap routes `/unload` and `/api/models/unload[/NAME]`) refuse a model with a background
+  job, or a `preempts` model with a request open or queued (§8.3). The answer is 409, and nothing
+  changes. `?force=1` sends the model away all the same. `/admin/pause` refuses as a whole; `/unload`
+  gives 409 for that model in its list and unloads the others.
 
 ---
 
@@ -681,6 +686,25 @@ that is `keep` or `pin`, and the waiter waits as for any model inside its quantu
 `scheduler.idle-grace` extends the hold into the gaps of a session: a model keeps its cards that long
 after its last request ended (inside swap-hold), so a swap does not fall between two turns and cost a
 reload for each. Both are off at 0.
+
+(local) A model with a background job (a video) holds like a pinned model: no exclusive partner, no
+host-memory need and no admin route sends it away, because unloading it loses minutes of work.
+
+(local) `preempts: true` on a model lets it outrank a held exclusive partner. The rules, in this order:
+
+1. A model with a background job keeps its cards.
+2. A busy `preempts` model keeps its cards with no time bound against a waiter of its priority or lower.
+   Two `preempts` models of equal priority do not send each other away.
+3. A `preempts` waiter of higher priority passes the quantum, swap-hold and idle-grace of its partner.
+   The partner drains for `scheduler.preempt-drain` (0: `drain-timeout`), then its open requests end.
+4. An idle `preempts` model keeps its cards for its idle-grace, whatever the waiter's wait, so
+   back-to-back jobs do not reload it.
+5. Then the quantum, swap-hold and idle-grace as above.
+
+A model without `preempts` waits as before. A waiter that a busy `preempts` model holds back waits up
+to `load-timeout`, then gets the 503. A streaming request that the drain ends gets an in-band SSE
+error after its HTTP 200, so a retry depends on the client. The flex reclaim (§6.4) frees the
+partner's KV at once, before the drain; the drain holds the room lock, so other loads wait for it.
 
 A demand whose room is held by something passing (another model's load, restore or park, reserved
 room, a model inside its quantum or `swap-hold`) waits for it rather than failing every request

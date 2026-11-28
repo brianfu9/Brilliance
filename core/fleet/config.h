@@ -69,6 +69,10 @@ struct ModelEntry {
     std::vector<std::string> aliases;
     int                      priority = 0;
     bool                     pin      = false;
+    /* (local) preempts: this model may send away an exclusive-group partner of lower priority that
+     * is held (busy, in its quantum, swap-hold or idle-grace), and nothing sends it away while it
+     * has a request or a background job open. False: the hold rules bind it as any other model. */
+    bool                     preempts = false;
     /* The cards this model may be placed on, in the file's order; empty means any of the
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
@@ -135,6 +139,9 @@ struct FleetConfig {
     /* (local) idle-grace: a model keeps its cards this long after its last request ended, while another
      * model waits for them and swap-hold is set (the gaps between the turns of one session). 0: off. */
     int64_t idle_grace_ms    = 0;
+    /* (local) preempt-drain: how long the requests of a model sent away by a `preempts` model may
+     * finish before they end. 0: drain-timeout. */
+    int64_t preempt_drain_ms = 0;
     int64_t keepalive_ms     = 10000;
     /* A device that has advanced nothing for this long ends the process, so a restart policy can
      * bring the server back (dev_stuck_exit_ms); 0 never. */

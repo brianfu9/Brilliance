@@ -94,6 +94,7 @@ int DirectFile::open(const char* path, int flags) {
     if (flags & RAD_DIO_WRITE)  of |= os::File::Write;
     if (flags & RAD_DIO_CREATE) of |= os::File::Create;
     if (flags & RAD_DIO_TRUNC)  of |= os::File::Trunc | os::File::Create;
+    if (flags & RAD_DIO_NOSHARE_WRITE) of |= os::File::NoShareWrite;   /* (local) */
     f_ = os::File::open(path, of | os::File::Direct);
     direct_ = f_.valid();
     if (!f_.valid() && (errno == EINVAL || errno == ENOTSUP)) {

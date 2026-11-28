@@ -170,8 +170,11 @@ File File::open(const std::string& path, unsigned flags) {
     if (flags & Sequential) attrs |= FILE_FLAG_SEQUENTIAL_SCAN;
 
     OwnerOnlySd sd(false);
-    HANDLE h = CreateFileW(widen(path).c_str(), access,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    /* (local) NoShareWrite: the KV snapshot's writer refuses a second writer, and a rename or
+     * delete of the file while it writes (kvsnap.cpp). */
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    if (flags & NoShareWrite) share = FILE_SHARE_READ;
+    HANDLE h = CreateFileW(widen(path).c_str(), access, share,
                            (flags & Private) ? sd.get() : nullptr, disp, attrs, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         fail();

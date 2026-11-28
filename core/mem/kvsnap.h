@@ -19,6 +19,9 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace rad {
 
@@ -35,10 +38,54 @@ struct KvSnapResult {
     int64_t entries = 0;
     int64_t ckpts = 0;
     int64_t sessions = 0;
-    int64_t bytes = 0;
+    int64_t bytes = 0;             /* save: the file's size; load: metadata + payload bytes read */
     int64_t skipped_expired = 0;
     int64_t skipped_capacity = 0;
     double  seconds = 0.0;
+    /* (local) delta snapshot (format v2). Save: bytes this save wrote (payload + index +
+     * superblocks), records carried over from the previous generation without a write, the new
+     * generation, and why it was a full save ("" for a delta). Load: the format and generation. */
+    int64_t     bytes_written = 0;
+    int64_t     payload_bytes = 0;     /* save: new entry + checkpoint extents written */
+    int64_t     index_bytes = 0;       /* the index blob, before its 4 KiB padding */
+    int64_t     entries_reused = 0;
+    int64_t     ckpts_reused = 0;
+    int64_t     entries_new = 0;
+    int64_t     ckpts_new = 0;
+    int64_t     bytes_in_gaps = 0;     /* save: new extents placed below the old file_bytes */
+    int64_t     file_bytes = 0;        /* v2: end of the highest extent of the generation */
+    int64_t     live_bytes = 0;        /* v2: sum of the generation's extents */
+    int64_t     spans = 0;             /* load: read spans after merging */
+    uint64_t    gen = 0;
+    int         version = 0;
+    std::string full_reason;           /* save: "v1", "no-state", "gen-mismatch", "compaction", ... */
+};
+
+/* (local) What the engine knows about the v2 generation on disk, from the last load or save. One
+ * per engine. A record is reused by a delta save only when its slot carries the `snap_synced` bit
+ * (IdleTiers::Rec, PrefixCache::Ckpt) AND its key is in `entries` / `ckpts` here: the bit means
+ * "this slot holds exactly the bytes at entries[key].off in generation `gen`". */
+struct KvSnapState {
+    bool     valid = false;            /* describes a committed v2 generation on disk */
+    uint64_t gen = 0, file_bytes = 0, live_bytes = 0;
+    struct Loc { uint64_t off = 0, sum = 0; };
+    std::unordered_map<BlockHash, Loc, BlockHashHash> entries, ckpts;  /* ALL records of gen, loaded or not */
+    std::vector<std::pair<uint64_t, uint64_t>> live;                   /* (off, len) of every extent of gen, incl. index */
+    /* Output: the records this save wrote, each with the host / checkpoint slot it read. The
+     * caller sets the bit only while the key still holds that slot. */
+    std::vector<std::pair<BlockHash, int32_t>> synced_entries, synced_ckpts;
+    int      source_version = 0;       /* format of the file last loaded or saved (1 or 2), 0 if none */
+
+    /* A delta save hashes up to this many reused slots and compares them with the index: a
+     * mismatch means a missed clear of the bit, and the save becomes a full save. 0 disables. */
+    int64_t sample_reused = 16;
+    /* Tests only: a delta save stops after this step (7..12 of the plan) as a crash would, with
+     * no cleanup and `state` unchanged. `tear_super` makes step 10 write only the first half of
+     * the new superblock over the old slot, then stop. */
+    int  fail_after_step = 0;
+    bool tear_super = false;
+    /* Tests only: >= 0 replaces the volume's free bytes in the free-space checks. */
+    int64_t free_bytes_override = -1;
 };
 
 /* Hash a model path's identity: for a regular file, size + first 64 KiB (container header); for a
@@ -52,16 +99,27 @@ void kvsnap_hash_str(uint64_t* h, const std::string& s);
 void kvsnap_hash_i64(uint64_t* h, int64_t v);
 
 /* Atomically save live host entries, valid checkpoints, and sessions to `path`.
- * If 0 entries and 0 checkpoints remain, removes any stale `path` and returns RAD_OK. */
+ * If 0 entries and 0 checkpoints remain, removes any stale `path` and returns RAD_OK.
+ * (local) Writes format v2. With a valid `state` that matches the file, a delta save writes only
+ * the payloads the file lacks, the index and one superblock; otherwise (or with a null state) a
+ * full save writes `<path>.tmp` and renames it. On RAD_OK `state` describes the new generation
+ * and `state->synced_*` name the records this save wrote; the caller marks them synced. */
+/* (local) Low disk space: a full save that lacks its live bytes + 2 GiB free, or a delta that lacks
+ * its growth + 2 GiB, writes nothing and returns RAD_E_FULL; after a delta the previous generation
+ * stays on disk and `state` still describes it. */
 int kvsnap_save(const std::string& path,
                 const KvSnapMeta& meta,
                 const PrefixCache& prefix,
                 const IdleTiers& tiers,
                 const HostArena* ck_store,
-                KvSnapResult* out = nullptr);
+                KvSnapResult* out = nullptr,
+                KvSnapState* state = nullptr);
 
 /* Load a snapshot from `path` into a freshly configured `prefix`, `tiers`, and `ck_store`.
  * Returns RAD_E_NOTFOUND silently when `path` does not exist.
+ * (local) Reads v1 and v2. A v1 file restores and leaves `state` invalid (the next save is a full
+ * v2 save); a v2 file fills `state` with every record and extent of its generation. Every v2
+ * payload's checksum is verified; a mismatch rolls back and returns RAD_E_FORMAT.
  * On fingerprint mismatch, truncation, or checksum error, logs RAD_WARN and returns RAD_E_FORMAT
  * leaving `prefix`, `tiers`, and `ck_store` untouched. */
 int kvsnap_load(const std::string& path,
@@ -69,6 +127,11 @@ int kvsnap_load(const std::string& path,
                 PrefixCache* prefix,
                 IdleTiers* tiers,
                 HostArena* ck_store,
-                KvSnapResult* out = nullptr);
+                KvSnapResult* out = nullptr,
+                KvSnapState* state = nullptr);
+
+/* (local) The payload checksum of the v2 format: XXH3-style lanes (util/simd.h) over the whole
+ * 64-byte stripes, the tail zero-padded into one more stripe, folded with the length. */
+uint64_t kvsnap_payload_sum(const void* data, size_t len);
 
 }  /* namespace rad */

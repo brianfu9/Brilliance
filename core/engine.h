@@ -981,6 +981,10 @@ private:
     bool                          snap_restored_ = false;
     int64_t                       snap_blocks_ = 0;
     int64_t                       snap_sessions_ = 0;
+    /* (local) The v2 snapshot generation on disk (kvsnap.h), from the restore to engine stop: a
+     * save after requests writes only the payloads the file lacks. Reset on any failure, so the
+     * next save is a full save. */
+    KvSnapState                   snap_state_;
     void                          kvsnap_load_file();
     void                          kvsnap_save_file();
     int  fail_loop(int st);

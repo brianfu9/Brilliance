@@ -38,6 +38,12 @@ enum {
 
     /* Open directly without O_DIRECT (intentionally using the Linux page cache, no warning). */
     RAD_DIO_BUFFERED = 32,
+
+    /* (local) Refuse other writers while this handle is open (Windows: no FILE_SHARE_WRITE, so a
+     * second engine cannot open the KV snapshot for writing at the same time). No effect on
+     * POSIX, which has no share modes. v0.4.0: 64, because upstream took 32 for RAD_DIO_BUFFERED
+     * (design adaptation a). */
+    RAD_DIO_NOSHARE_WRITE = 64,
 };
 
 class DirectFile {

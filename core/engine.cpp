@@ -3683,17 +3683,23 @@ void Engine::kvsnap_load_file() {
     HostArena* ck = ck_store_.enabled() ? ck_store_.mem_arena() : nullptr;
     KvSnapResult res{};
     const int rc = kvsnap_load(cfg_.prefix_cache_file, kvsnap_meta_, &lead.prefix, &lead.tiers,
-                               ck, &res);
+                               ck, &res, &snap_state_);
+    if (rc != RAD_OK) snap_state_ = {};   /* (local) the next save is a full save */
     if (rc == RAD_E_NOTFOUND) {
         RAD_INFO("kv snap: no existing snapshot at %s; starting cold",
                  cfg_.prefix_cache_file.c_str());
     } else if (rc == RAD_OK) {
+        /* (local) the format, and for v2 the generation and the read spans after merging */
+        const std::string fmt_s = res.version == 2
+            ? "v2 gen " + std::to_string((unsigned long long)res.gen) + ", " +
+                  std::to_string((long long)res.spans) + " spans"
+            : "v1";
         RAD_INFO("kv snap: restored %lld block(s) (%lld tokens), %lld checkpoint(s), %lld "
-                 "session(s) (%s) from %s in %.2f s (skipped %lld expired, %lld capacity)",
+                 "session(s) (%s) from %s (%s) in %.2f s (skipped %lld expired, %lld capacity)",
                  (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),
                  (long long)res.ckpts, (long long)res.sessions,
-                 humanb(res.bytes).c_str(), cfg_.prefix_cache_file.c_str(), res.seconds,
-                 (long long)res.skipped_expired, (long long)res.skipped_capacity);
+                 humanb(res.bytes).c_str(), cfg_.prefix_cache_file.c_str(), fmt_s.c_str(),
+                 res.seconds, (long long)res.skipped_expired, (long long)res.skipped_capacity);
         snap_restored_  = true;
         snap_blocks_    = lead.prefix.size();
         snap_sessions_  = lead.prefix.sessions_tracked();
@@ -3751,18 +3757,36 @@ void Engine::kvsnap_save_file() {
     kvsnap_meta_.ttl_s = cfg_.prefix_cache_ttl;
     HostArena* ck = ck_store_.enabled() ? ck_store_.mem_arena() : nullptr;
     KvSnapResult res{};
+    const uint64_t prev_gen = snap_state_.gen;
     const int rc = kvsnap_save(cfg_.prefix_cache_file, kvsnap_meta_, lead.prefix, lead.tiers,
-                               ck, &res);
+                               ck, &res, &snap_state_);
     if (rc == RAD_OK) {
-        if (res.entries > 0 || res.ckpts > 0)
-            RAD_INFO("kv snap: saved %lld block(s) (%lld tokens), %lld checkpoint(s), %lld "
-                     "session(s) (%s) to %s in %.2f s",
+        /* (local) The slots this save wrote now match the generation on disk. */
+        lead.tiers.mark_snap_synced(snap_state_.synced_entries);
+        lead.prefix.mark_ckpt_synced(snap_state_.synced_ckpts);
+        if (res.entries == 0 && res.ckpts == 0)
+            RAD_INFO("kv snap: cache empty on unload; cleared %s", cfg_.prefix_cache_file.c_str());
+        else if (!res.full_reason.empty())
+            RAD_INFO("kv snap: full save (reason: %s) gen %llu: saved %lld block(s) (%lld tokens), "
+                     "%lld checkpoint(s), %lld session(s), wrote %s to %s in %.2f s",
+                     res.full_reason.c_str(), (unsigned long long)res.gen,
                      (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),
                      (long long)res.ckpts, (long long)res.sessions,
-                     humanb(res.bytes).c_str(), cfg_.prefix_cache_file.c_str(), res.seconds);
+                     humanb(res.bytes_written).c_str(), cfg_.prefix_cache_file.c_str(),
+                     res.seconds);
         else
-            RAD_INFO("kv snap: cache empty on unload; cleared %s", cfg_.prefix_cache_file.c_str());
+            RAD_INFO("kv snap: delta save gen %llu -> %llu: wrote %lld new block(s), %lld new "
+                     "checkpoint(s) (%s payload + %s index, %s written), reused %lld / %lld "
+                     "block(s), %lld / %lld checkpoint(s), file %s (live %s) in %.2f s",
+                     (unsigned long long)prev_gen, (unsigned long long)res.gen,
+                     (long long)res.entries_new, (long long)res.ckpts_new,
+                     humanb(res.payload_bytes).c_str(), humanb(res.index_bytes).c_str(),
+                     humanb(res.bytes_written).c_str(),
+                     (long long)res.entries_reused, (long long)res.entries,
+                     (long long)res.ckpts_reused, (long long)res.ckpts,
+                     humanb(res.file_bytes).c_str(), humanb(res.live_bytes).c_str(), res.seconds);
     } else {
+        snap_state_ = {};   /* (local) a later save is a full save */
         RAD_WARN("kv snap: save to %s failed (%s)",
                  cfg_.prefix_cache_file.c_str(), rad_strerror(rc));
     }

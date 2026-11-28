@@ -50,6 +50,7 @@ public:
         DeleteOnClose = 1u << 7,
         Random   = 1u << 8,   /* FILE_FLAG_RANDOM_ACCESS: no read-ahead */
         Sequential = 1u << 9, /* FILE_FLAG_SEQUENTIAL_SCAN */
+        NoShareWrite = 1u << 10, /* (local) only FILE_SHARE_READ: refuse a second writer, rename, delete */
     };
 
     File() = default;

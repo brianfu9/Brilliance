@@ -28,6 +28,7 @@
 #include "sched_fakes.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10407,6 +10408,865 @@ TEST(kvsnap_round_trip_and_safety_guards) {
     f1.pc.set_tiers(nullptr);
 }
 
+/* ------------------------------------------------------------------ (local) delta KV snapshot, format v2
+ *
+ * A rig is one engine's view in miniature: the hybrid fixture (16-token blocks of 2048 bytes, 16 KiB
+ * checkpoints), an IdleTiers host arena, and the fill byte each saved slot carries. */
+namespace {
+
+struct SnapRig {
+    Fixture   f;
+    IdleTiers t;
+    IdleTiers::Config tc{};
+    int64_t entry_bytes = 0, ckpt_bytes = 0;
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat, cpat;   /* entry / checkpoint fills */
+
+    int build(int64_t host_slots = 16, int64_t ckpt_slots = 4) {
+        int rc = f.build(/*with_linear=*/true, ckpt_slots);
+        if (rc != RAD_OK) return rc;
+        entry_bytes = f.kv.plan(G_FULL)->bytes_per_block;
+        ckpt_bytes  = f.kv.checkpoint_bytes();
+        tc.host_cap_bytes = entry_bytes * host_slots;
+        tc.entry_bytes    = entry_bytes;
+        tc.ckpt_bytes     = ckpt_bytes;
+        tc.ckpt_slots     = ckpt_slots;
+        tc.block_tokens   = f.pc.block_size();
+        rc = t.configure(tc);
+        if (rc != RAD_OK) return rc;
+        f.pc.set_tiers(&t);
+        return RAD_OK;
+    }
+    ~SnapRig() { f.pc.set_tiers(nullptr); }
+
+    KvSnapMeta meta(uint64_t fp = 0x0ddba11c0ffee000ull) const {
+        KvSnapMeta m{};
+        m.fingerprint         = fp;
+        m.block_size          = f.pc.block_size();
+        m.entry_bytes         = entry_bytes;
+        m.ckpt_bytes          = ckpt_bytes;
+        m.checkpoint_interval = f.pc.checkpoint_interval();
+        m.ttl_s               = 3600;
+        return m;
+    }
+
+    /* Copy every queued write-back into its host slot with fills fill0, fill0 + 1, ... */
+    int64_t write_back(uint8_t fill0) {
+        std::vector<TierJob> wb;
+        t.plan_writeback(64, &wb);
+        for (size_t i = 0; i < wb.size(); ++i) {
+            const uint8_t fill = (uint8_t)(fill0 + i);
+            pat[wb[i].key] = fill;
+            std::memset(t.arena().at(wb[i].host_slot), fill, (size_t)entry_bytes);
+            t.report(wb[i], true);
+        }
+        return (int64_t)wb.size();
+    }
+
+    /* Publish `n_blocks` whole blocks for session `sid` and copy them to the host. */
+    std::vector<BlockHash> add_chain(uint64_t sid, int32_t tok_base, int n_blocks, uint8_t fill0) {
+        const auto toks = tok_run(tok_base, n_blocks * 16);
+        publish(f, sid, toks, (int64_t)toks.size());
+        const std::vector<BlockHash> hs = chain_of(toks);
+        t.note_session(sid, hs, (int64_t)toks.size(), rad_mono_ns(), fmt("conv-%llu", (unsigned long long)sid));
+        CHECK_EQ(write_back(fill0), (int64_t)n_blocks);
+        return hs;
+    }
+
+    /* Reserve (or re-reserve) the checkpoint at `pos` under `h`, fill it, commit it. */
+    void ckpt(uint64_t sid, int64_t pos, const BlockHash& h, uint8_t fill) {
+        int32_t slot = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(sid, pos, h, &slot));
+        CHECK(slot >= 0);
+        if (slot < 0) return;
+        std::memset(f.ck.at(slot), fill, (size_t)ckpt_bytes);
+        f.pc.commit_checkpoint(h);
+        cpat[h] = fill;
+    }
+
+    /* Recompute an entry the host held, as a request that missed the host copy would, and give
+     * it fresh bytes: same key, different bytes. */
+    void rebound(const BlockHash& h, uint8_t fill) {
+        int32_t blk = -1;
+        CHECK_OK(f.kv.reserve_block(G_FULL, &blk));
+        t.rebound(h, { blk }, rad_mono_ns());
+        std::vector<TierJob> wb;
+        t.plan_writeback(64, &wb);
+        CHECK_EQ(wb.size(), 1u);
+        for (TierJob& j : wb) {
+            std::memset(t.arena().at(j.host_slot), fill, (size_t)entry_bytes);
+            pat[j.key] = fill;
+            t.report(j, true);
+        }
+    }
+
+    /* What the engine does after a save. */
+    void mark(const KvSnapState& st) {
+        t.mark_snap_synced(st.synced_entries);
+        f.pc.mark_ckpt_synced(st.synced_ckpts);
+    }
+
+    /* Every host slot and checkpoint slot carries the fill `want` names, end to end. */
+    int64_t matching(const std::unordered_map<BlockHash, uint8_t, BlockHashHash>& want,
+                     const std::unordered_map<BlockHash, uint8_t, BlockHashHash>& cwant) const {
+        int64_t ok = 0;
+        std::vector<IdleTiers::SnapHostRec> recs;
+        t.export_snap(&recs, nullptr);
+        for (const auto& r : recs) {
+            auto it = want.find(r.key);
+            if (it == want.end()) continue;
+            const auto* p = static_cast<const uint8_t*>(t.arena().at(r.host_slot));
+            if (p && p[0] == it->second && p[entry_bytes / 2] == it->second &&
+                p[entry_bytes - 1] == it->second)
+                ++ok;
+        }
+        std::vector<PrefixCache::SnapEntry> es;
+        std::vector<PrefixCache::SnapCkpt> cks;
+        f.pc.export_snap(&es, &cks);
+        for (const auto& c : cks) {
+            auto it = cwant.find(c.prefix);
+            if (it == cwant.end()) continue;
+            const auto* p = static_cast<const uint8_t*>(f.ck.at(c.slot));
+            if (p && p[0] == it->second && p[ckpt_bytes - 1] == it->second) ++ok;
+        }
+        return ok;
+    }
+};
+
+std::string snap_tmp(const char* tag) {
+    return (std::filesystem::temp_directory_path() /
+            fmt("rad_kvsnap_%s_%lld.kvsnap", tag, (long long)rad_mono_ns())).string();
+}
+
+uint32_t file_u32(const std::string& path, int64_t off) {
+    uint32_t v = 0;
+    if (FILE* fp = std::fopen(path.c_str(), "rb")) {
+        if (std::fseek(fp, (long)off, SEEK_SET) == 0 && std::fread(&v, sizeof v, 1, fp) != 1) v = 0;
+        std::fclose(fp);
+    }
+    return v;
+}
+
+void file_poke(const std::string& path, int64_t off, const void* p, size_t n) {
+    FILE* fp = std::fopen(path.c_str(), "r+b");
+    CHECK(fp != nullptr);
+    if (!fp) return;
+    CHECK_EQ(std::fseek(fp, (long)off, SEEK_SET), 0);
+    CHECK_EQ(std::fwrite(p, 1, n, fp), n);
+    std::fclose(fp);
+}
+
+uint64_t round4k(uint64_t v) { return (v + 4095) & ~4095ull; }
+
+/* The standard gen 1 used by most cases: 8 blocks (fills 0x10..) under session 1 with checkpoints
+ * at 64 (0x5A) and 128 (0xA5). */
+std::vector<BlockHash> gen1_content(SnapRig& r) {
+    const std::vector<BlockHash> hs = r.add_chain(1, 9000, 8, 0x10);
+    if (hs.size() == 8) {
+        r.ckpt(1, 64, hs[3], 0x5A);
+        r.ckpt(1, 128, hs[7], 0xA5);
+    }
+    return hs;
+}
+
+}  /* namespace */
+
+TEST(kvsnap_v2_round_trip) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    /* The stripe checksum takes a tail that is not a multiple of 64 and folds the length. */
+    {
+        std::vector<uint8_t> a(101, 7);
+        std::vector<uint8_t> b = a;
+        b.push_back(0);
+        CHECK(kvsnap_payload_sum(a.data(), 100) != kvsnap_payload_sum(a.data(), 101));
+        CHECK(kvsnap_payload_sum(a.data(), 101) != kvsnap_payload_sum(b.data(), 102));
+        CHECK_EQ(kvsnap_payload_sum(a.data(), 101), kvsnap_payload_sum(b.data(), 101));
+        a[100] ^= 1;
+        CHECK(kvsnap_payload_sum(a.data(), 101) != kvsnap_payload_sum(b.data(), 101));
+    }
+
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r1).size(), 8u);
+    const std::string path = snap_tmp("v2rt");
+    KvSnapState st;
+    KvSnapResult saved{};
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &saved, &st), RAD_OK);
+    CHECK_EQ(saved.full_reason, std::string("no-state"));
+    CHECK_EQ(saved.gen, 1ull);
+    CHECK_EQ(saved.entries, 8ll);
+    CHECK_EQ(saved.ckpts, 2ll);
+    CHECK(st.valid);
+    CHECK_EQ(st.gen, 1ull);
+    CHECK_EQ(st.synced_entries.size(), 8u);
+    CHECK_EQ(st.synced_ckpts.size(), 2u);
+    CHECK_EQ(file_u32(path, 4096 + 4), 2u);                    /* version 2, gen 1 in slot 1 */
+    CHECK_EQ((int64_t)std::filesystem::file_size(path), saved.file_bytes);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st2;
+    KvSnapResult loaded{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &loaded, &st2), RAD_OK);
+    CHECK_EQ(loaded.version, 2);
+    CHECK_EQ(loaded.gen, 1ull);
+    CHECK_EQ(loaded.entries, 8ll);
+    CHECK_EQ(loaded.ckpts, 2ll);
+    CHECK_EQ(loaded.sessions, 1ll);
+    CHECK(st2.valid);
+    CHECK_EQ(st2.gen, 1ull);
+    CHECK_EQ(st2.entries.size(), 8u);
+    CHECK_EQ(st2.ckpts.size(), 2u);
+    CHECK_EQ(st2.file_bytes, st.file_bytes);
+    CHECK_EQ(r2.matching(r1.pat, r1.cpat), 10ll);
+    /* Restored slots carry the bit; a null state on save is a full save. */
+    std::vector<IdleTiers::SnapHostRec> recs;
+    r2.t.export_snap(&recs, nullptr);
+    for (const auto& rec : recs) CHECK(rec.snap_synced);
+    KvSnapResult again{};
+    CHECK_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &again), RAD_OK);
+    CHECK_EQ(again.full_reason, std::string("no-state"));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_delta_writes_fewer_bytes) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("delta");
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat, cpat;
+    {
+        SnapRig r1;
+        REQUIRE_EQ(r1.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r1).size(), 8u);
+        KvSnapState st;
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+        pat = r1.pat;
+        cpat = r1.cpat;
+    }
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    REQUIRE(st.valid);
+    const auto more = r2.add_chain(2, 30000, 2, 0x60);
+    REQUIRE_EQ(more.size(), 2u);
+    for (const auto& kv : r2.pat) pat[kv.first] = kv.second;
+
+    const uint64_t stride = round4k((uint64_t)r2.entry_bytes);
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.gen, 2ull);
+    CHECK_EQ(d.entries, 10ll);
+    CHECK_EQ(d.entries_reused, 8ll);
+    CHECK_EQ(d.entries_new, 2ll);
+    CHECK_EQ(d.ckpts_reused, 2ll);
+    CHECK_EQ(d.ckpts_new, 0ll);
+    /* Step 10 writes one 4 KiB superblock slot; the index rounds up to 4 KiB. */
+    CHECK_EQ((uint64_t)d.bytes_written, 2 * stride + round4k((uint64_t)d.index_bytes) + 4096);
+    CHECK_EQ(st.synced_entries.size(), 2u);
+    CHECK_EQ(st.gen, 2ull);
+    r2.mark(st);
+
+    /* Nothing changed: only the index and one superblock. */
+    KvSnapResult z{};
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &z, &st), RAD_OK);
+    CHECK_EQ(z.full_reason, std::string(""));
+    CHECK_EQ(z.gen, 3ull);
+    CHECK_EQ(z.entries_new, 0ll);
+    CHECK_EQ(z.ckpts_new, 0ll);
+    CHECK_EQ((uint64_t)z.bytes_written, round4k((uint64_t)z.index_bytes) + 4096);
+
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.gen, 3ull);
+    CHECK_EQ(l.entries, 10ll);
+    CHECK_EQ(l.ckpts, 2ll);
+    CHECK_EQ(r3.matching(pat, cpat), 12ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_rebound_and_ckpt_rewrite_are_saved) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("rebound");
+    std::vector<BlockHash> hs;
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat, cpat;
+    {
+        SnapRig r1;
+        REQUIRE_EQ(r1.build(), RAD_OK);
+        hs = gen1_content(r1);
+        REQUIRE_EQ(hs.size(), 8u);
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena()), RAD_OK);
+        pat = r1.pat;
+        cpat = r1.cpat;
+    }
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    REQUIRE(st.valid);
+    /* Same key, new bytes: the rebound entry and the checkpoint written again in place. */
+    r2.rebound(hs[2], 0xEE);
+    r2.ckpt(77, 64, hs[3], 0x77);
+    pat[hs[2]] = 0xEE;
+    cpat[hs[3]] = 0x77;
+
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.entries_new, 1ll);
+    CHECK_EQ(d.entries_reused, 7ll);
+    CHECK_EQ(d.ckpts_new, 1ll);
+    CHECK_EQ(d.ckpts_reused, 1ll);
+    r2.mark(st);
+
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.gen, 2ull);
+    CHECK_EQ(l.entries, 8ll);
+    CHECK_EQ(l.ckpts, 2ll);
+    CHECK_EQ(r3.matching(pat, cpat), 10ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_torn_super_falls_back) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("torn");
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r1).size(), 8u);
+    KvSnapState st;
+    KvSnapResult g1{};
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &g1, &st), RAD_OK);
+    r1.mark(st);
+    const auto pat1 = r1.pat;
+    const auto cpat1 = r1.cpat;
+    REQUIRE_EQ(r1.add_chain(2, 30000, 2, 0x60).size(), 2u);
+    KvSnapResult g2{};
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &g2, &st), RAD_OK);
+    REQUIRE_EQ(g2.gen, 2ull);
+    CHECK_EQ(g2.full_reason, std::string(""));
+    REQUIRE(g2.file_bytes > g1.file_bytes);
+
+    /* Tear gen 2's superblock (slot 2 % 2 = 0), and scribble over everything gen 1 does not use:
+     * gen 2's new extents past gen 1's file_bytes, and past the end of the file. */
+    const std::vector<uint8_t> zeros(100, 0);
+    file_poke(path, 0, zeros.data(), zeros.size());
+    const std::vector<uint8_t> junk((size_t)(g2.file_bytes - g1.file_bytes) + 65536, 0xCD);
+    file_poke(path, g1.file_bytes, junk.data(), junk.size());
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st2;
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l, &st2), RAD_OK);
+    CHECK_EQ(l.gen, 1ull);
+    CHECK_EQ(l.entries, 8ll);
+    CHECK_EQ(l.ckpts, 2ll);
+    CHECK_EQ(r2.matching(pat1, cpat1), 10ll);
+    CHECK_EQ(st2.gen, 1ull);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* A v1 file as the pre-v2 writer laid it out: header, metadata, packed payloads, footer. */
+static void write_v1_snapshot(const std::string& path, const KvSnapMeta& meta,
+                              const std::vector<int32_t>& tokens,
+                              const std::vector<BlockHash>& hs, const std::vector<uint8_t>& fills) {
+    struct V1Header {
+        uint32_t magic, version;
+        uint64_t fingerprint, saved_wall_ns;
+        int64_t  block_size, entry_bytes, ckpt_bytes, checkpoint_interval;
+        uint64_t n_entries, n_ckpts, n_sessions, meta_bytes, meta_checksum;
+        uint64_t entry_data_off, ckpt_data_off, total_bytes, reserved;
+    };
+    static_assert(sizeof(V1Header) == 128, "v1 header");
+    std::vector<uint8_t> m;
+    auto put = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        m.insert(m.end(), b, b + n);
+    };
+    for (size_t i = 0; i < hs.size(); ++i) {
+        const int64_t depth = (int64_t)i;
+        const uint64_t age = 0;
+        const uint8_t kids = 1;
+        put(&hs[i].hi, 8); put(&hs[i].lo, 8); put(&depth, 8); put(&age, 8); put(&kids, 1);
+        put(tokens.data() + i * (size_t)meta.block_size, (size_t)meta.block_size * 4);
+    }
+    {
+        const uint64_t sidx = 1, zero = 0;
+        const int64_t ntok = (int64_t)hs.size() * meta.block_size;
+        const uint32_t llen = 2, clen = (uint32_t)hs.size();
+        put(&sidx, 8); put(&ntok, 8); put(&zero, 8); put(&zero, 8);
+        put(&llen, 4); put("v1", 2); put(&clen, 4);
+        for (const BlockHash& h : hs) { put(&h.hi, 8); put(&h.lo, 8); }
+    }
+    uint64_t ck = 1469598103934665603ull;
+    kvsnap_hash_bytes(&ck, m.data(), m.size());
+    V1Header h{};
+    h.magic = 0x53564B52u;
+    h.version = 1;
+    h.fingerprint = meta.fingerprint;
+    h.saved_wall_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+    h.block_size = meta.block_size;
+    h.entry_bytes = meta.entry_bytes;
+    h.ckpt_bytes = meta.ckpt_bytes;
+    h.checkpoint_interval = meta.checkpoint_interval;
+    h.n_entries = hs.size();
+    h.n_sessions = 1;
+    h.meta_bytes = m.size();
+    h.meta_checksum = ck;
+    h.entry_data_off = round4k(128 + m.size());
+    h.ckpt_data_off = round4k(h.entry_data_off + hs.size() * (uint64_t)meta.entry_bytes);
+    h.total_bytes = h.ckpt_data_off + 16;
+    std::vector<uint8_t> file((size_t)h.total_bytes, 0);
+    std::memcpy(file.data(), &h, sizeof h);
+    std::memcpy(file.data() + 128, m.data(), m.size());
+    for (size_t i = 0; i < hs.size(); ++i)
+        std::memset(file.data() + h.entry_data_off + i * (uint64_t)meta.entry_bytes, fills[i],
+                    (size_t)meta.entry_bytes);
+    const uint32_t fmagic = 0x524B5653u, fver = 1;
+    std::memcpy(file.data() + h.total_bytes - 16, &fmagic, 4);
+    std::memcpy(file.data() + h.total_bytes - 12, &fver, 4);
+    std::memcpy(file.data() + h.total_bytes - 8, &h.total_bytes, 8);
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    CHECK(fp != nullptr);
+    if (!fp) return;
+    CHECK_EQ(std::fwrite(file.data(), 1, file.size(), fp), file.size());
+    std::fclose(fp);
+}
+
+TEST(kvsnap_v1_file_loads_then_saves_v2) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("v1");
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    const auto tokens = tok_run(5000, 4 * 16);
+    const std::vector<BlockHash> hs = chain_of(tokens);
+    const std::vector<uint8_t> fills = { 0x41, 0x42, 0x43, 0x44 };
+    write_v1_snapshot(path, r.meta(), tokens, hs, fills);
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat;
+    for (size_t i = 0; i < hs.size(); ++i) pat[hs[i]] = fills[i];
+
+    KvSnapState st;
+    st.gen = 99;                                     /* a load replaces whatever was there */
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r.meta(), &r.f.pc, &r.t, r.f.ck.mem_arena(), &l, &st), RAD_OK);
+    CHECK_EQ(l.version, 1);
+    CHECK_EQ(l.entries, 4ll);
+    CHECK_EQ(l.sessions, 1ll);
+    CHECK(!st.valid);
+    CHECK_EQ(st.source_version, 1);
+    CHECK_EQ(r.matching(pat, {}), 4ll);
+
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+    CHECK_EQ(s.full_reason, std::string("v1"));
+    CHECK_EQ(s.gen, 1ull);
+    CHECK_EQ(file_u32(path, 4096 + 4), 2u);          /* gen 1's superblock: slot 1 % 2 */
+    CHECK(st.valid);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult l2{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l2), RAD_OK);
+    CHECK_EQ(l2.version, 2);
+    CHECK_EQ(l2.entries, 4ll);
+    CHECK_EQ(r2.matching(pat, {}), 4ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_compaction) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("compact");
+    SnapRig r;
+    REQUIRE_EQ(r.build(32), RAD_OK);
+    const auto hs = r.add_chain(1, 9000, 10, 0x10);
+    REQUIRE_EQ(hs.size(), 10u);
+    KvSnapState st;
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+    r.mark(st);
+    /* Rewrite two blocks a round. Small dead gaps (under 32 strides) take no new entries, so
+     * the file grows until the new generation would pass 1.5 x its live bytes. */
+    bool compacted = false;
+    int deltas = 0;
+    for (int round = 0; round < 8 && !compacted; ++round) {
+        r.rebound(hs[(size_t)(2 * round) % 10], (uint8_t)(0x80 + 2 * round));
+        r.rebound(hs[(size_t)(2 * round + 1) % 10], (uint8_t)(0x81 + 2 * round));
+        const auto before = std::filesystem::file_size(path);
+        KvSnapResult d{};
+        REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_OK);
+        r.mark(st);
+        if (d.full_reason == "compaction") {
+            compacted = true;
+            CHECK(std::filesystem::file_size(path) < before);
+            CHECK_EQ((uint64_t)d.file_bytes, 8192 + (uint64_t)d.live_bytes);
+        } else {
+            CHECK_EQ(d.full_reason, std::string(""));
+            CHECK((d.file_bytes - 8192) * 2 <= d.live_bytes * 3);
+            ++deltas;
+        }
+    }
+    CHECK(compacted);
+    CHECK(deltas >= 1);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(32), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.entries, 10ll);
+    CHECK_EQ(r2.matching(r.pat, {}), 10ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_fingerprint_change_forces_full) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("fp");
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r).size(), 8u);
+    const KvSnapMeta a = r.meta(0xAAAAull), b = r.meta(0xBBBBull);
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_save(path, a, r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    r.mark(st);
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, b, r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+    CHECK_EQ(s.full_reason, std::string("gen-mismatch"));
+    CHECK_EQ(s.entries_reused, 0ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    CHECK_EQ(kvsnap_load(path, a, &r2.f.pc, &r2.t, r2.f.ck.mem_arena()), RAD_E_FORMAT);
+    CHECK_EQ(r2.f.pc.size(), 0ll);
+    CHECK_EQ(kvsnap_load(path, b, &r2.f.pc, &r2.t, r2.f.ck.mem_arena()), RAD_OK);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_payload_checksum_mismatch_goes_cold) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("cksum");
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r).size(), 8u);
+        REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena()), RAD_OK);
+    }
+    /* One payload byte of the first entry (payloads start at 8192). */
+    const uint8_t flip = 0xFF;
+    file_poke(path, 8192 + 100, &flip, 1);
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st;
+    CHECK_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), nullptr, &st), RAD_E_FORMAT);
+    CHECK_EQ(r2.f.pc.size(), 0ll);
+    CHECK_EQ(r2.t.arena().used_slots(), 0ll);
+    CHECK_EQ(r2.f.ck.used_slots(), 0ll);
+    CHECK(!st.valid);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* Gen 1, then a delta gen 2 that rewrites one checkpoint (its gen 1 extent and gen 1's index go
+ * dead), then gen 3 rewriting it again with the test hook armed: gen 3's new extents land in
+ * those gen-1-only extents. Returns gen 3's save status. */
+static int three_gens(SnapRig& r, const std::string& path, KvSnapState* st,
+                      std::unordered_map<BlockHash, uint8_t, BlockHashHash>* pat2,
+                      std::unordered_map<BlockHash, uint8_t, BlockHashHash>* cpat2,
+                      KvSnapResult* g3, int fail_step, bool tear) {
+    const auto hs = gen1_content(r);
+    CHECK_EQ(hs.size(), 8u);
+    if (hs.size() != 8) return RAD_E_STATE;
+    CHECK_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, st), RAD_OK);
+    r.mark(*st);
+    r.ckpt(1, 128, hs[7], 0xB1);
+    KvSnapResult g2{};
+    CHECK_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &g2, st), RAD_OK);
+    CHECK_EQ(g2.full_reason, std::string(""));
+    CHECK_EQ(g2.gen, 2ull);
+    CHECK_EQ(g2.ckpts_new, 1ll);
+    CHECK_EQ(g2.bytes_in_gaps, 0ll);                 /* gen 1 had no gaps: all at the tail */
+    r.mark(*st);
+    *pat2 = r.pat;
+    *cpat2 = r.cpat;
+    r.ckpt(1, 128, hs[7], 0xC2);
+    st->fail_after_step = fail_step;
+    st->tear_super = tear;
+    return kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), g3, st);
+}
+
+TEST(kvsnap_crash_before_commit_keeps_previous_gen) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("crash9");
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat2, cpat2;
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        KvSnapState st;
+        KvSnapResult g3{};
+        /* Gen 3 stops after its payload, index and sync (step 9), before the superblock. */
+        CHECK(three_gens(r, path, &st, &pat2, &cpat2, &g3, 9, false) != RAD_OK);
+        CHECK_EQ(g3.gen, 3ull);
+        /* The reuse happened: gen 3 wrote below gen 2's file_bytes, where only gen 1 lived. */
+        CHECK(g3.bytes_in_gaps >= r.ckpt_bytes);
+        CHECK_EQ(st.gen, 2ull);                      /* state untouched by the stopped save */
+    }
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.gen, 2ull);
+    CHECK_EQ(l.entries, 8ll);
+    CHECK_EQ(l.ckpts, 2ll);
+    CHECK_EQ(r2.matching(pat2, cpat2), 10ll);        /* every checksum held: gen 2's bytes */
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_torn_super_during_save_keeps_previous_gen) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("tear10");
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat2, cpat2;
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        KvSnapState st;
+        KvSnapResult g3{};
+        /* Step 10 writes half of gen 3's superblock over slot 3 % 2 = 1 (gen 1's), then stops. */
+        CHECK(three_gens(r, path, &st, &pat2, &cpat2, &g3, 10, true) != RAD_OK);
+        CHECK_EQ(g3.gen, 3ull);
+        CHECK(g3.bytes_in_gaps > 0);
+    }
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st2;
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l, &st2), RAD_OK);
+    CHECK_EQ(l.gen, 2ull);
+    CHECK_EQ(st2.gen, 2ull);
+    CHECK_EQ(r2.matching(pat2, cpat2), 10ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* Low disk space: a delta keeps gen N on disk and in the state, and no full save runs (it would
+ * need the old file plus a whole temp file). A full save with too little space writes nothing. */
+TEST(kvsnap_low_space_keeps_previous_gen) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("lowspace");
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r).size(), 8u);
+    const auto pat1 = r.pat;
+    const auto cpat1 = r.cpat;
+    KvSnapState st;
+    KvSnapResult g1{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &g1, &st), RAD_OK);
+    r.mark(st);
+    const auto size1 = std::filesystem::file_size(path);
+    const auto mtime1 = std::filesystem::last_write_time(path);
+    REQUIRE_EQ(r.add_chain(2, 30000, 2, 0x60).size(), 2u);   /* the delta must grow the file */
+
+    st.free_bytes_override = 1ll << 20;                      /* 1 MiB free: under the margin */
+    KvSnapResult d{};
+    CHECK_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_E_FULL);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK(st.valid);
+    CHECK_EQ(st.gen, 1ull);
+    CHECK_EQ(st.synced_entries.size(), 0u);
+    CHECK_EQ(std::filesystem::file_size(path), size1);
+    CHECK(std::filesystem::last_write_time(path) == mtime1);
+    CHECK(!std::filesystem::exists(path + ".tmp"));
+
+    /* No state: a full save, which also checks first and leaves the old file. */
+    KvSnapState fresh;
+    fresh.free_bytes_override = 1ll << 20;
+    CHECK_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &fresh), RAD_E_FULL);
+    CHECK(!fresh.valid);
+    CHECK(!std::filesystem::exists(path + ".tmp"));
+    CHECK_EQ(std::filesystem::file_size(path), size1);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.gen, 1ull);
+    CHECK_EQ(l.entries, 8ll);
+    CHECK_EQ(r2.matching(pat1, cpat1), 10ll);
+
+    /* With space again, the same state does the delta. */
+    st.free_bytes_override = -1;
+    KvSnapResult d2{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d2, &st), RAD_OK);
+    CHECK_EQ(d2.full_reason, std::string(""));
+    CHECK_EQ(d2.gen, 2ull);
+    CHECK_EQ(d2.entries_new, 2ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* Plan step 5: an entry the load skipped for capacity is still a gen N extent. A delta never
+ * places a new extent (here the index) over it, so gen N stays whole until the commit. */
+TEST(kvsnap_delta_skips_capacity_skipped_extents) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("capskip");
+    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat1, cpat1;
+    {
+        SnapRig r1;
+        REQUIRE_EQ(r1.build(), RAD_OK);
+        /* One checkpoint, on a shallow block the load keeps: a dropped checkpoint would make the
+         * new generation small enough to compact instead of a delta. */
+        const auto hs = r1.add_chain(1, 9000, 8, 0x10);
+        REQUIRE_EQ(hs.size(), 8u);
+        r1.ckpt(1, 64, hs[3], 0x5A);
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena()), RAD_OK);
+        pat1 = r1.pat;
+        cpat1 = r1.cpat;
+    }
+    {
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(/*host_slots=*/6), RAD_OK);
+        KvSnapState st;
+        KvSnapResult l{};
+        REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l, &st), RAD_OK);
+        CHECK_EQ(l.entries, 6ll);
+        CHECK_EQ(l.skipped_capacity, 2ll);
+        CHECK_EQ(l.ckpts, 1ll);
+        CHECK_EQ(st.entries.size(), 8u);                     /* all records of gen 1 */
+        /* Stop after the payload, index and sync, before the superblock: gen 1 must survive. */
+        st.fail_after_step = 9;
+        KvSnapResult d{};
+        CHECK(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &d, &st) != RAD_OK);
+        CHECK_EQ(d.gen, 2ull);
+        CHECK_EQ(d.bytes_in_gaps, 0ll);                      /* gen 1 had no free gaps */
+    }
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(), RAD_OK);
+    KvSnapResult l3{};
+    REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), &l3), RAD_OK);
+    CHECK_EQ(l3.gen, 1ull);
+    CHECK_EQ(l3.entries, 8ll);
+    CHECK_EQ(r3.matching(pat1, cpat1), 9ll);                 /* every checksum held */
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* A reused slot whose bytes changed while its bit stayed set (a missed clear) is caught by the
+ * sample, and the save becomes a full save that writes the slot's current bytes. */
+TEST(kvsnap_sample_mismatch_forces_full) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("sample");
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    const auto hs = gen1_content(r);
+    REQUIRE_EQ(hs.size(), 8u);
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    r.mark(st);
+    std::vector<IdleTiers::SnapHostRec> recs;
+    r.t.export_snap(&recs, nullptr);
+    int32_t slot = -1;
+    for (const auto& rec : recs)
+        if (rec.key == hs[4]) {
+            CHECK(rec.snap_synced);
+            slot = rec.host_slot;
+        }
+    REQUIRE(slot >= 0);
+    std::memset(r.t.arena().at(slot), 0x3C, (size_t)r.entry_bytes);   /* bit left set */
+    r.pat[hs[4]] = 0x3C;
+
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+    CHECK_EQ(s.full_reason, std::string("sample-mismatch"));
+    CHECK_EQ(s.gen, 2ull);
+    CHECK_EQ(s.entries_reused, 0ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.gen, 2ull);
+    CHECK_EQ(r2.matching(r.pat, r.cpat), 10ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* Import, then a save, then the entry is evicted and comes back under the same key in another
+ * slot before the caller marks: the mark must not set the bit on the new slot. */
+TEST(kvsnap_mark_skips_reinserted_slot) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("remark");
+    std::vector<BlockHash> hs;
+    {
+        SnapRig r1;
+        REQUIRE_EQ(r1.build(), RAD_OK);
+        hs = gen1_content(r1);
+        REQUIRE_EQ(hs.size(), 8u);
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena()), RAD_OK);
+    }
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    REQUIRE_EQ(kvsnap_load(path, r.meta(), &r.f.pc, &r.t, r.f.ck.mem_arena()), RAD_OK);   /* import */
+    KvSnapState st;                                  /* no state: a full save names all 8 */
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    REQUIRE_EQ(st.synced_entries.size(), 8u);
+
+    auto rec_of = [&](const BlockHash& h) {
+        std::vector<IdleTiers::SnapHostRec> recs;
+        r.t.export_snap(&recs, nullptr);
+        for (const auto& rec : recs)
+            if (rec.key == h) return rec;
+        return IdleTiers::SnapHostRec{};
+    };
+    const int32_t old_slot = rec_of(hs[2]).host_slot;
+    REQUIRE(old_slot >= 0);
+    /* Evict and reinsert: hold the freed slot so the new copy lands in another one. */
+    int32_t blk = -1;
+    CHECK_OK(r.f.kv.reserve_block(G_FULL, &blk));
+    r.t.rebound(hs[2], { blk }, rad_mono_ns());
+    const int32_t hold = r.t.arena().alloc();
+    CHECK(hold >= 0);
+    REQUIRE_EQ(r.write_back(0x99), 1ll);
+    if (hold >= 0) r.t.arena().free(hold);
+    const auto moved = rec_of(hs[2]);
+    REQUIRE(moved.host_slot >= 0);
+    CHECK(moved.host_slot != old_slot);
+    CHECK(!moved.snap_synced);
+
+    r.mark(st);
+    CHECK(!rec_of(hs[2]).snap_synced);               /* the stale (key, slot) pair is ignored */
+    CHECK(rec_of(hs[1]).snap_synced);
+
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.entries_new, 1ll);
+    CHECK_EQ(d.entries_reused, 7ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* H3 + M8: when the host arena is full and wb_stuck_ makes writeback_waiting() return false,
+ * IdleTiers::plan_flush_step() must drain starved() DropHost jobs FIRST, clearing wb_stuck_ so
+ * newer higher-value writebacks land on host RAM instead of being lost to evict_lru. */
+/* H2 + M5: PrefixCache::reclaim_above() leaves entries below the target mark untouched in VRAM,
+ * moves host-backed entries above the mark to the host tier without erasing, skips held_ chains,
+ * and only erases uncopied unheld VRAM-only entries above the mark when allow_erase is true. */
+/* M7: spare_tokens_peek() returns the same value as spare_tokens() without decaying short_peak_. */
+/* H1: PrefixCache::reclaim_above() uses KVManager::flex_mark_blocks() (accounting for buf_blocks
+ * and held_hist bucket rounding) so after host copies land and above-mark entries are dropped,
+ * spare_tokens_peek() reaches the requested loan goal and set_loan(loan_goal) succeeds with 0
+ * evictions. */
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND

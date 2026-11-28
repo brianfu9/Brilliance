@@ -578,6 +578,13 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             }
         }
     }
+    /* (local) KV snapshot writes (Deps::kvsnap_tally). */
+    if (deps_.kvsnap_tally) {
+        int64_t written = 0, saves = 0;
+        deps_.kvsnap_tally(&written, &saves);
+        o["kvsnap_written_bytes_total"] = (double)written;
+        o["kvsnap_saves"]               = saves;
+    }
     /* The process's start, unix seconds: with a request id, a key unique across restarts. */
     o["started_at"] = started_at_;
     /* Seconds this process took to come up, the cost of a restart; 0 before the server listens. */
@@ -671,6 +678,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                                    { "ttl", m.prefix_ckpt_expired },
                                    { "release", m.prefix_ckpt_released },
                                    { "dead", m.prefix_ckpt_dead } };
+        /* (local) Admissions that restored linear state from a checkpoint, and those whose
+         * checkpoint was below its session's deepest (CacheHit::ckpt_non_tip). */
+        o["ckpt_restores"]         = m.ckpt_restores;
+        o["ckpt_restores_non_tip"] = m.ckpt_restores_non_tip;
         o["prefill_tps"]     = m.prefill_tps;
         o["decode_tps"]      = m.decode_tps;
         o["draft_accept"]    = m.draft_acceptance;

@@ -134,6 +134,12 @@ struct SchedMetricsCommon {
     int64_t hit_cut_resumed_below = 0;
     int64_t hit_cut_tokens = 0;
     int64_t prefix_restore_cuts = 0;
+    /* (local) Admissions that restore linear state from a checkpoint (ckpt_src >= 0 when the
+     * admission succeeds), and of those, the ones whose checkpoint was not the deepest of its
+     * session chain at lookup time (CacheHit::ckpt_non_tip). Counted once per admission with the
+     * hit accounting, not per lookup, so a refused-and-retried admission counts once. */
+    int64_t ckpt_restores = 0;
+    int64_t ckpt_restores_non_tip = 0;
     /* Tokens of KV given up, by DropFrom and DropWhy (radiance:kv_dropped_tokens_total), and
      * tokens a running sequence lost to preemption by recompute (what it published stays). */
     int64_t kv_dropped[kDropFroms][kDropWhys] = {};

@@ -3349,6 +3349,74 @@ TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
     CHECK_EQ(held.back(), 576ll);
 }
 
+/* (local) CacheHit::ckpt_non_tip: a hit that resumes from a snapshot below the deepest valid one
+ * of the session owning it is non-tip; one at the session's deepest is a tip restore. Judged at
+ * lookup time, before take_over moves the snapshots, and an uncommitted reservation deeper down
+ * does not count. */
+TEST(a_checkpoint_hit_below_its_sessions_deepest_is_non_tip) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16));
+    const auto a = tok_run(4242, 16 * 41);
+    publish(f, 1, a, 16 * 40);
+    const std::vector<BlockHash> hs = chain_of(a);
+    for (int i = 1; i <= 8; ++i) ckpt_at(f, 1, hs, i * 64);   /* 64 .. 512, tip 512 */
+
+    /* The whole prompt again: the deepest snapshot under the hit is the tip. */
+    f.pc.begin_step();
+    CacheHit h = f.pc.lookup(a, {});
+    REQUIRE_EQ(h.n_linear_tokens, 512);
+    CHECK(h.checkpoint_slot >= 0);
+    CHECK(!h.ckpt_non_tip);
+
+    /* A deeper reservation not yet committed is no tip to resume from. */
+    f.pc.begin_step();
+    int32_t pending = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(1, 576, hs[35], &pending));
+    h = f.pc.lookup(a, {});
+    REQUIRE_EQ(h.n_linear_tokens, 512);
+    CHECK(!h.ckpt_non_tip);
+    f.pc.commit_checkpoint(hs[35]);                       /* now the tip is 576 */
+
+    /* A prompt leaving the chain after 200 tokens lands on the ladder at 192, below 576. */
+    auto b = a;
+    b.resize(16 * 20);
+    for (int i = 200; i < (int)b.size(); ++i) b[(size_t)i] = 900000 + i;
+    f.pc.begin_step();
+    h = f.pc.lookup(b, {});
+    REQUIRE_EQ(h.n_linear_tokens, 192);
+    CHECK(h.ckpt_non_tip);
+    /* The same prompt as session 2 is still judged against session 1's chain: take_over runs after
+     * the classification. */
+    f.pc.begin_step();
+    h = f.pc.lookup(b, {}, nullptr, nullptr, /*session=*/2);
+    REQUIRE_EQ(h.n_linear_tokens, 192);
+    CHECK(h.ckpt_non_tip);
+    /* take_over moved 64..192 under session 2, where 192 is now the deepest. */
+    CHECK_EQ(f.pc.checkpoints(2).back(), 192ll);
+    f.pc.begin_step();
+    h = f.pc.lookup(b, {});
+    REQUIRE_EQ(h.n_linear_tokens, 192);
+    CHECK(!h.ckpt_non_tip);
+    /* And session 1 keeps 256 .. 576: a hit at 256 is below its tip, the full prompt at it. */
+    auto c = a;
+    c.resize(16 * 18);
+    for (int i = 260; i < (int)c.size(); ++i) c[(size_t)i] = 800000 + i;
+    f.pc.begin_step();
+    h = f.pc.lookup(c, {});
+    REQUIRE_EQ(h.n_linear_tokens, 256);
+    CHECK(h.ckpt_non_tip);
+    f.pc.begin_step();
+    h = f.pc.lookup(a, {});
+    REQUIRE_EQ(h.n_linear_tokens, 576);
+    CHECK(!h.ckpt_non_tip);
+
+    /* No snapshot handed out, never non-tip. */
+    const auto other = tok_run(777777, 16 * 8);
+    h = f.pc.lookup(other, {});
+    CHECK_EQ(h.checkpoint_slot, -1);
+    CHECK(!h.ckpt_non_tip);
+}
+
 /* The store full of tips and one snapshot every turn resumes from: the tips go first, oldest
  * first, since a hand-out is a use and a tip has no other protection. */
 TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
@@ -10687,6 +10755,145 @@ TEST(kvsnap_delta_writes_fewer_bytes) {
     CHECK_EQ(r3.matching(pat, cpat), 12ll);
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+/* (local) The write tally: each successful save adds the bytes it wrote and stores the sum in the
+ * index header's reserved word (IdxHead::reserved, offset 40 of the index); a load reads it back.
+ * A file with no tally (written before it, reserved 0) loads and restarts the count at 0; a
+ * garbled tally fails the index checksum, the load goes cold with the tally at 0, and the next
+ * save still succeeds. */
+namespace {
+uint64_t file_u64(const std::string& path, int64_t off) {
+    uint64_t v = 0;
+    if (FILE* fp = std::fopen(path.c_str(), "rb")) {
+        if (std::fseek(fp, (long)off, SEEK_SET) != 0 || std::fread(&v, sizeof v, 1, fp) != 1) v = 0;
+        std::fclose(fp);
+    }
+    return v;
+}
+/* The live superblock slot of a v2 file at generation `gen`, and its index offset and size. */
+int64_t sb_at(uint64_t gen) { return (int64_t)((gen % 2) * 4096); }
+uint64_t index_off_of(const std::string& path, uint64_t gen) { return file_u64(path, sb_at(gen) + 80); }
+/* Rewrite the tally word as a pre-tally writer left it, with the index and superblock checksums
+ * fixed up so the file stays valid. */
+void zero_tally_validly(const std::string& path, uint64_t gen) {
+    const int64_t sb = sb_at(gen);
+    const uint64_t ioff = file_u64(path, sb + 80), ibytes = file_u64(path, sb + 88);
+    std::vector<uint8_t> idx((size_t)ibytes);
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    REQUIRE(fp != nullptr);
+    CHECK_EQ(std::fseek(fp, (long)ioff, SEEK_SET), 0);
+    CHECK_EQ(std::fread(idx.data(), 1, idx.size(), fp), idx.size());
+    uint8_t sbb[128];
+    CHECK_EQ(std::fseek(fp, (long)sb, SEEK_SET), 0);
+    CHECK_EQ(std::fread(sbb, 1, sizeof sbb, fp), sizeof sbb);
+    std::fclose(fp);
+    std::memset(idx.data() + 40, 0, 8);
+    const uint64_t isum = kvsnap_payload_sum(idx.data(), idx.size());
+    std::memcpy(sbb + 96, &isum, 8);
+    const uint64_t ssum = kvsnap_payload_sum(sbb, 120);
+    std::memcpy(sbb + 120, &ssum, 8);
+    file_poke(path, (int64_t)ioff, idx.data(), idx.size());
+    file_poke(path, sb, sbb, sizeof sbb);
+}
+}  /* namespace */
+
+TEST(kvsnap_write_tally_persists_in_the_index_header) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("tally");
+    int64_t t1 = 0;
+    {
+        SnapRig r1;
+        REQUIRE_EQ(r1.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r1).size(), 8u);
+        KvSnapState st;
+        KvSnapResult s1{};
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, &r1.f.ck, &s1, &st), RAD_OK);
+        CHECK(s1.bytes_written > 0);
+        CHECK_EQ(s1.written_total, s1.bytes_written);
+        CHECK_EQ((int64_t)st.written_total, s1.bytes_written);
+        CHECK_EQ((int64_t)file_u64(path, (int64_t)index_off_of(path, 1) + 40), s1.bytes_written);
+        t1 = s1.written_total;
+    }
+
+    /* A load carries it; a delta save adds exactly what it wrote. */
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapState st;
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, &r2.f.ck, &l, &st), RAD_OK);
+    CHECK_EQ(l.written_total, t1);
+    CHECK_EQ((int64_t)st.written_total, t1);
+    REQUIRE_EQ(r2.add_chain(2, 30000, 2, 0x60).size(), 2u);
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, &r2.f.ck, &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.written_total, t1 + d.bytes_written);
+    CHECK_EQ((int64_t)file_u64(path, (int64_t)index_off_of(path, d.gen) + 40), d.written_total);
+    r2.mark(st);
+    const int64_t t2 = d.written_total;
+
+    /* reset_state keeps the tally: a full save after the state lost its generation adds to it. */
+    st.valid = false;
+    st.source_version = 0;
+    KvSnapResult full{};
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, &r2.f.ck, &full, &st), RAD_OK);
+    CHECK_EQ(full.full_reason, std::string("no-state"));
+    CHECK_EQ(full.written_total, t2 + full.bytes_written);
+    const uint64_t gen_full = full.gen;
+
+    /* No tally in the file (a gen written before it): the load succeeds and the count restarts. */
+    zero_tally_validly(path, gen_full);
+    {
+        SnapRig r3;
+        REQUIRE_EQ(r3.build(), RAD_OK);
+        KvSnapState s3;
+        s3.written_total = 12345;              /* a load replaces whatever the state held */
+        KvSnapResult l3{};
+        REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, &r3.f.ck, &l3, &s3), RAD_OK);
+        CHECK_EQ(l3.entries, 10ll);
+        CHECK_EQ(l3.written_total, 0ll);
+        CHECK_EQ(s3.written_total, 0ull);
+        KvSnapResult z{};
+        REQUIRE_EQ(kvsnap_save(path, r3.meta(), r3.f.pc, r3.t, &r3.f.ck, &z, &s3), RAD_OK);
+        CHECK_EQ(z.written_total, z.bytes_written);
+    }
+
+    /* A garbled tally word: the index checksum fails, the load goes cold at 0, a save still works. */
+    {
+        uint64_t gen = 0;
+        {
+            SnapRig r4;
+            REQUIRE_EQ(r4.build(), RAD_OK);
+            KvSnapResult l4{};
+            REQUIRE_EQ(kvsnap_load(path, r4.meta(), &r4.f.pc, &r4.t, &r4.f.ck, &l4), RAD_OK);
+            gen = l4.gen;
+        }
+        const uint64_t junk = 0xdeadbeefcafef00dull;
+        file_poke(path, (int64_t)index_off_of(path, gen) + 40, &junk, sizeof junk);
+        SnapRig r5;
+        REQUIRE_EQ(r5.build(), RAD_OK);
+        KvSnapState s5;
+        s5.written_total = 999;
+        KvSnapResult l5{};
+        CHECK_EQ(kvsnap_load(path, r5.meta(), &r5.f.pc, &r5.t, &r5.f.ck, &l5, &s5), RAD_E_FORMAT);
+        CHECK_EQ(s5.written_total, 0ull);
+        CHECK(!s5.valid);
+        REQUIRE_EQ(gen1_content(r5).size(), 8u);
+        KvSnapResult s6{};
+        REQUIRE_EQ(kvsnap_save(path, r5.meta(), r5.f.pc, r5.t, &r5.f.ck, &s6, &s5), RAD_OK);
+        CHECK_EQ(s6.written_total, s6.bytes_written);
+    }
+
+    /* Missing file: nothing to load, tally 0. */
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    SnapRig r6;
+    REQUIRE_EQ(r6.build(), RAD_OK);
+    KvSnapState s7;
+    s7.written_total = 5;
+    CHECK_EQ(kvsnap_load(path, r6.meta(), &r6.f.pc, &r6.t, &r6.f.ck, nullptr, &s7), RAD_E_NOTFOUND);
+    CHECK_EQ(s7.written_total, 0ull);
 }
 
 TEST(kvsnap_rebound_and_ckpt_rewrite_are_saved) {

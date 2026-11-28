@@ -511,6 +511,7 @@ public:
         int32_t   slot = -1;
         uint64_t  used = 0, made = 0, resumed = 0;
         uint64_t  used_ns = 0;
+        bool      snap_synced = false;   /* (local) Ckpt::snap_synced */
     };
     void export_snap(std::vector<SnapEntry>* entries, std::vector<SnapCkpt>* ckpts) const;
     int  import_host_entry(const BlockHash& key, std::vector<int32_t> tokens,
@@ -518,6 +519,9 @@ public:
     int  import_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                            int32_t slot, uint64_t used, uint64_t made, uint64_t resumed,
                            uint64_t used_ns);
+    /* (local) A save wrote these checkpoints' slots into the generation it committed
+     * (KvSnapState::synced_ckpts), only while the prefix still holds the slot the save read. */
+    void mark_ckpt_synced(const std::vector<std::pair<BlockHash, int32_t>>& written);
 
     struct Stats {
         int64_t lookups = 0, block_hits = 0, block_misses = 0;
@@ -574,6 +578,10 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* (local) The slot holds exactly the snapshot generation's bytes for this prefix
+         * (KvSnapState). Set by import_checkpoint and mark_ckpt_synced; cleared when
+         * reserve_checkpoint hands the slot out again as a save target. */
+        bool      snap_synced = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,

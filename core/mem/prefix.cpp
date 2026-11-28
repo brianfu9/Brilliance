@@ -1208,6 +1208,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
          * reservation in this step places its ladder from THAT session's tip and may not keep
          * this position. Held until the save is committed. */
         if (!reserved(prefix)) reserved_.push_back(prefix);
+        existing->second.snap_synced = false;   /* (local) the state is written again in place */
         *slot_out = existing->second.slot;
         return RAD_OK;
     }
@@ -1509,6 +1510,7 @@ void PrefixCache::export_snap(std::vector<SnapEntry>* entries,
             sc.made    = c.made;
             sc.resumed = c.resumed;
             sc.used_ns = c.used_ns;
+            sc.snap_synced = c.snap_synced;
             ckpts->push_back(sc);
         }
     }
@@ -1544,11 +1546,21 @@ int PrefixCache::import_checkpoint(uint64_t session, int64_t pos, const BlockHas
     c.resumed = resumed;
     c.used_ns = used_ns;
     c.valid   = true;
+    c.snap_synced = true;   /* (local) restored from the snapshot */
     ck_by_prefix_.emplace(prefix, c);
     ++ck_positions_[pos];
     ck_by_session_[session].push_back(prefix);
     clock_ = std::max(clock_, std::max(used, std::max(made, resumed)));
     if (tiers_) tiers_->note_snapshot(prefix, slot, pos);
     return RAD_OK;
+}
+
+void PrefixCache::mark_ckpt_synced(const std::vector<std::pair<BlockHash, int32_t>>& written) {
+    for (const auto& w : written) {
+        auto it = ck_by_prefix_.find(w.first);
+        if (it != ck_by_prefix_.end() && it->second.valid && w.second >= 0 &&
+            it->second.slot == w.second)
+            it->second.snap_synced = true;
+    }
 }
 }  /* namespace rad */

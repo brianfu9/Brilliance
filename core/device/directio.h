@@ -35,6 +35,11 @@ enum {
      * silent buffered fallback makes the weight tier ~3x slower and is invisible in a profile.
      * For tests, which run on whatever /tmp is. */
     RAD_DIO_ALLOW_BUFFERED = 16,
+
+    /* (local) Refuse other writers while this handle is open (Windows: no FILE_SHARE_WRITE, so a
+     * second engine cannot open the KV snapshot for writing at the same time). No effect on
+     * POSIX, which has no share modes. */
+    RAD_DIO_NOSHARE_WRITE = 32,
 };
 
 class DirectFile {

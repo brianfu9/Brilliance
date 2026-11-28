@@ -125,6 +125,7 @@ void IdleTiers::give_slot(int32_t slot) {
 void IdleTiers::free_host(Rec& r) {
     give_slot(r.host_slot);
     r.host_slot = -1;
+    r.snap_synced = false;   /* (local) the slot no longer holds the snapshot's bytes */
 }
 
 void IdleTiers::queue_clean(const BlockHash& key, Rec& r) {
@@ -535,6 +536,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (job.host_slot >= 0) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
+                    r.snap_synced = false;   /* (local) fresh bytes in a new slot */
                     ++stats_.to_host;
                 } else {
                     give_slot(job.host_slot);
@@ -553,6 +555,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 r.tier = KVTier::Device;
                 r.blocks = job.blocks;
                 /* The host copy is kept, so the entry is clean on landing. */
+                if (r.host_slot != job.host_slot) r.snap_synced = false;   /* (local) */
                 r.host_slot = job.host_slot;
                 /* A request is about to hit it. */
                 if (now_ns) r.used_ns = now_ns;
@@ -833,6 +836,7 @@ void IdleTiers::export_snap(std::vector<SnapHostRec>* host_recs,
             sr.host_slot = r.host_slot;
             sr.depth     = r.depth;
             sr.used_ns   = r.used_ns;
+            sr.snap_synced = r.snap_synced;
             host_recs->push_back(sr);
         }
     }
@@ -866,8 +870,18 @@ int IdleTiers::import_host_rec(const BlockHash& key, int32_t host_slot, int64_t 
     r.doomed    = false;
     r.queued    = false;
     r.clean_q   = false;
+    r.snap_synced = true;    /* (local) restored from the snapshot: the slot holds the file's bytes */
     relist(key, r);
     return RAD_OK;
+}
+
+void IdleTiers::mark_snap_synced(const std::vector<std::pair<BlockHash, int32_t>>& written) {
+    std::lock_guard lk(mu_);
+    for (const auto& w : written) {
+        auto it = recs_.find(w.first);
+        if (it != recs_.end() && w.second >= 0 && it->second.host_slot == w.second)
+            it->second.snap_synced = true;
+    }
 }
 
 void IdleTiers::import_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,

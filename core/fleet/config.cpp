@@ -66,7 +66,7 @@ const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
  * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "preempts", "ttl", "flex", "park", "cards" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -602,14 +602,16 @@ int Reader::read_scheduler(const Item& sec, FleetConfig* out) {
         else if (k == "drain-timeout") s = duration(it, &out->drain_timeout_ms);
         else if (k == "swap-hold")     s = duration(it, &out->swap_hold_ms);
         else if (k == "idle-grace")    s = duration(it, &out->idle_grace_ms);
+        else if (k == "preempt-drain") s = duration(it, &out->preempt_drain_ms);
         else if (k == "keepalive")     s = duration(it, &out->keepalive_ms);
         else if (k == "stuck-exit")    s = duration(it, &out->stuck_exit_ms);
         else if (k == "warm-up")       s = boolean(it, &out->warm_up);
         else if (k == "max-in-flight") s = integer(it, 1, 4096, &out->max_in_flight);
         else {
             return fail(it.node, "scheduler." + k + " is not a scheduler key" +
-                                 suggest(k, { "load-timeout", "drain-timeout", "swap-hold", "idle-grace", "keepalive",
-                                              "stuck-exit", "warm-up", "max-in-flight" }));
+                                 suggest(k, { "load-timeout", "drain-timeout", "swap-hold", "idle-grace",
+                                              "preempt-drain", "keepalive", "stuck-exit", "warm-up",
+                                              "max-in-flight" }));
         }
         if (s < 0) return s;
     }
@@ -747,6 +749,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "pin") return boolean(it, &e->pin);
+    if (k == "preempts") return boolean(it, &e->preempts);   /* (local) */
     if (k == "cards") {
         e->cards.clear();
         if (scalar(it.node) && str(it.node.val()) == "all") return RAD_OK;
@@ -1228,6 +1231,8 @@ void print_reference(FILE* to) {
         "                                       into the waiting model's wait (below load-timeout; 0: quantum alone)\n"
         "  idle-grace: DURATION                 a model keeps its cards this long after its last request, inside\n"
         "                                       swap-hold, so a swap misses the gaps between turns (0: off)\n"
+        "  preempt-drain: DURATION              how long a model sent away by a preempts: model may finish\n"
+        "                                       requests (0: drain-timeout)\n"
         "  keepalive: DURATION                  SSE comment interval while a request waits (10s)\n"
         "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"
@@ -1242,6 +1247,8 @@ void print_reference(FILE* to) {
         "                                       for what to load. Takes only aliases: beside it\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
+        "    preempts: true|false               sends away a held exclusive partner of lower priority, and\n"
+        "                                       stays while it has work open (false)\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"
         "    ttl: DURATION                      park after this long without requests\n"
         "    flex: true|false | {kv: {min-tokens, max-tokens, weight}, experts: {min-mib, max-mib}}\n"

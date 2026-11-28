@@ -62,12 +62,48 @@ bool leaves_before(const Resident& a, const Resident& b);
  * one with most cards in `prefer` (where the model was before), then the lowest cards. With
  * `fixed` set only that card set is considered. A card named in `need_on` needs that many bytes
  * instead of `need`: a parked model's ranks can each have a different part still on their cards.
+ * A forced member that is pinned stays, and so does one that is kept, unless `requester_preempts`
+ * and its priority is below `priority` (local: a `preempts` model sends a held partner away).
  *
  * True with *out filled, or false with *why naming what is in the way. */
 bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& residents, int tp,
                int64_t need, int priority, const std::vector<size_t>& forced,
                const std::vector<int>& prefer, const std::vector<int>* fixed, RoomPlan* out,
-               std::string* why, const std::map<int, int64_t>* need_on = nullptr);
+               std::string* why, const std::map<int, int64_t>* need_on = nullptr,
+               bool requester_preempts = false);
+
+/* (local) The units of a together group leave as one (docs/MULTIMODEL.md §8.5): the residents at
+ * `at` (indices into *v, ascending, two or more) are taken out of *v and one Resident that stands
+ * for all of them goes at the end. It has the first one's id, every member's bytes on each card,
+ * the highest priority, and it is pinned, kept or busy when any member is; parked only when every
+ * member is. */
+void merge_together(std::vector<Resident>* v, const std::vector<size_t>& at);
+
+/* (local) What Fleet::swap_held decides from, as plain values. The victim is the model that may
+ * have to leave; the waiter is the model that waits for its cards (none: `has_waiter` false). */
+struct HoldInput {
+    bool     eligible = false;    /* resident, loaded, not parked and not pinned or held by an admin load */
+    bool     background = false;  /* a background job runs (a video): it cannot park mid-way */
+    bool     busy = false;        /* requests open or queued */
+    bool     quantum = false;     /* busy, and inside its quantum since it came on */
+    bool     victim_preempts = false;
+    int      victim_priority = 0;
+    bool     has_waiter = false;
+    bool     waiter_preempts = false;
+    int      waiter_priority = 0;
+    int64_t  swap_hold_ms = 0;
+    int64_t  idle_grace_ms = 0;
+    uint64_t now_ns = 0;
+    uint64_t last_used_ns = 0;    /* the end of its last request; 0 none */
+    uint64_t wait_since_ns = 0;   /* the start of the waiter's wait; 0 not started */
+};
+
+/* (local) Whether the victim keeps its cards against the waiter, in this order: a background job
+ * holds; a busy `preempts` victim holds with no time bound against a waiter of its priority or
+ * lower (or no waiter); a `preempts` waiter of higher priority passes every hold below; an idle
+ * `preempts` victim holds for its idle-grace whatever the waiter's wait; then the quantum; then
+ * swap-hold and idle-grace, bounded by the waiter's wait. */
+bool swap_hold_decision(const HoldInput& h);
 
 /* The claim a model gets in a fleet of several (§6.3): its need plus what its flex floor asks for,
  * never above what it can use. `kv_min_tokens` and `experts_min_mib` are the YAML flex floors

@@ -77,6 +77,7 @@ groups:
 - **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
   - **(local) Exclusive groups & `scheduler.idle-grace`:** `swap-hold` binds an exclusive-group partner too: the group still sends the partner away, but only once it has no work or the hold has run out (`plan_room` refuses a forced victim that is `keep` or `pin`, and the waiter waits as for any model inside its quantum). `scheduler.idle-grace` extends the hold into the gaps of a session: a model keeps its cards that long after its last request ended (inside `swap-hold`), so a swap does not fall between two turns and cost a reload for each. Both are off at `0`.
+  - **(local) Background jobs & `preempts` (`scheduler.preempt-drain`):** A model with a background job (a video) holds like a pinned model. Setting `preempts: true` on a model lets it outrank a held exclusive partner of lower priority (draining the partner for `scheduler.preempt-drain`, or `drain-timeout` when `0`), while keeping its own cards with no time bound while busy against equal or lower priority waiters (and for `idle-grace` when idle).
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight` (`1..4096`; omit for unlimited), or updated live at runtime via `POST /admin/max-in-flight` (global; `0` clears the cap) and `POST /admin/models/:name/max-in-flight` (per-model).
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
 
@@ -98,6 +99,8 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/models/:name/pin` | Pin a model so the scheduler never evicts it |
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
+
+**(local) Admin refusal (`?force=1`):** Routes that send a model away (`/admin/models/:name/{unload,park,off}`, `/admin/pause`, `/unload`, `/api/models/unload[/:name]`) return `409` without changing state if a target has a background job or is a busy `preempts` model. Add `?force=1` to override.
 
 ---
 

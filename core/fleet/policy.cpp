@@ -49,7 +49,7 @@ bool on(const Resident& r, int card) {
 bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& residents, int tp,
                int64_t need, int priority, const std::vector<size_t>& forced,
                const std::vector<int>& prefer, const std::vector<int>* fixed, RoomPlan* out,
-               std::string* why, const std::map<int, int64_t>* need_on) {
+               std::string* why, const std::map<int, int64_t>* need_on, bool requester_preempts) {
     auto need_of = [&](int card) {
         if (need_on)
             if (const auto it = need_on->find(card); it != need_on->end()) return it->second;
@@ -92,9 +92,11 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
 
     /* (local) An exclusive-group partner leaves for this load whatever its priority, but not while
      * it is held: `keep` (a quantum, swap-hold or idle grace, Fleet::swap_held) and `pin` bind it as
-     * they bind a model that may leave by choice. The caller waits and asks again. */
+     * they bind a model that may leave by choice. The caller waits and asks again. A `preempts`
+     * requester takes a kept partner of lower priority all the same (Fleet::swap_held lets it pass
+     * first; this is the safety net); a pinned one never. */
     for (const Resident& r : residents)
-        if (is_forced(r) && (r.keep || r.pin)) {
+        if (is_forced(r) && (r.pin || (r.keep && !(requester_preempts && r.priority < priority)))) {
             *why = "a model of its exclusive group is " + std::string(r.pin ? "pinned" : "at work (swap-hold)");
             return false;
         }
@@ -171,6 +173,60 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
            " bytes even after every model allowed to leave has left";
     if (!blocking.empty()) *why += "; staying: #" + blocking;
     return false;
+}
+
+void merge_together(std::vector<Resident>* v, const std::vector<size_t>& at) {
+    if (at.size() < 2) return;
+    Resident u = (*v)[at[0]];
+    u.members.clear();
+    u.charges.clear();
+    u.cards.clear();
+    std::map<int, int64_t> per;
+    for (size_t i : at) {
+        const Resident& r = (*v)[i];
+        if (r.members.empty()) u.members.push_back(r.id);
+        u.members.insert(u.members.end(), r.members.begin(), r.members.end());
+        for (int c : r.cards) per[c] += r.gives(c);
+        u.priority = std::max(u.priority, r.priority);
+        u.pin = u.pin || r.pin;
+        u.keep = u.keep || r.keep;   /* (local) one held member holds the unit */
+        u.busy = u.busy || r.busy;
+        u.parked = u.parked && r.parked;
+        u.idle_s = std::min(u.idle_s, r.idle_s);
+        if (i != at[0]) u.restore_s += r.restore_s;
+    }
+    for (auto& [c, b] : per) { u.cards.push_back(c); u.charges.push_back(b); }
+    for (size_t k = at.size(); k-- > 0;) v->erase(v->begin() + (long)at[k]);
+    v->push_back(u);
+}
+
+bool swap_hold_decision(const HoldInput& h) {
+    if (!h.eligible) return false;
+    if (h.background) return true;
+    /* (local) A `preempts` model at work loses its work if it leaves: no time bound. Two of equal
+     * priority do not send each other away. */
+    if (h.busy && h.victim_preempts && (!h.has_waiter || h.victim_priority >= h.waiter_priority))
+        return true;
+    /* (local) A `preempts` waiter of higher priority passes the quantum, swap-hold and idle-grace. */
+    if (h.has_waiter && h.waiter_preempts && h.waiter_priority > h.victim_priority) return false;
+    /* (local) An idle `preempts` model keeps its cards for its idle-grace whatever the wait, so
+     * back-to-back jobs do not reload it. */
+    if (!h.busy && h.victim_preempts && h.idle_grace_ms > 0 && h.last_used_ns &&
+        h.now_ns > h.last_used_ns && h.now_ns - h.last_used_ns < (uint64_t)h.idle_grace_ms * 1000000ull)
+        return true;
+    if (h.quantum) return true;
+    if (h.swap_hold_ms <= 0 || !h.has_waiter) return false;
+    if (!h.busy) {
+        /* (local) idle-grace: between two requests of one session a model has none open. It keeps its
+         * cards this long after its last request ended, inside the same swap-hold bound, so a swap
+         * does not fall in the gap and cost a reload for every turn. */
+        if (h.idle_grace_ms <= 0 || !h.last_used_ns || h.now_ns <= h.last_used_ns ||
+            h.now_ns - h.last_used_ns >= (uint64_t)h.idle_grace_ms * 1000000ull)
+            return false;
+    }
+    /* A demand that has not started its wait (a warm-up, a plan before the wait) holds for the full time. */
+    const uint64_t since = h.wait_since_ns;
+    return since == 0 || since > h.now_ns || (h.now_ns - since) / 1000000ull < (uint64_t)h.swap_hold_ms;
 }
 
 int64_t flex_claim(int64_t need, int64_t want, int64_t kv_fixed, int64_t kv_ceiling,

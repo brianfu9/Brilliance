@@ -173,6 +173,9 @@ struct SchedReq {
      * so a failed admission gives the hit back (admit_one) and the next attempt looks it up
      * again. */
     int32_t  ckpt_src = -1;
+    /* (local) The lookup that set ckpt_src handed out a snapshot below its session's deepest
+     * (CacheHit::ckpt_non_tip). Read only while ckpt_src >= 0. */
+    bool     ckpt_non_tip = false;
 
     /* The prefix hit this admission attempt found, in tokens, and whether its accounting is still
      * owed. Counted once, when admission succeeds; counting each retry of a request that does not

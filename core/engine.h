@@ -688,6 +688,13 @@ private:
      * save after requests writes only the payloads the file lacks. Reset on any failure, so the
      * next save is a full save. */
     KvSnapState                   snap_state_;
+    /* (local) The snapshot write tally (KvSnapState::written_total), kept here because a failure
+     * resets snap_state_: from the restore, then after each successful save; and the saves this
+     * engine made. Atomic for /stats (Deps::kvsnap_tally). `snap_tally_since_` is "first run"
+     * when the file carried a tally, else the date of this engine's first save. */
+    std::atomic<int64_t>          snap_written_total_{0};
+    std::atomic<int64_t>          snap_saves_{0};
+    std::string                   snap_tally_since_;
     void                          load_prefix_cache();
     void                          save_prefix_cache();
     int  fail_loop(int st);

@@ -109,6 +109,10 @@ static_assert(offsetof(SnapSuper, sb_sum) == 120, "sb_sum covers the 120 bytes b
 
 struct IdxHead {
     uint32_t magic, version;
+    /* (local) `reserved` carries the write tally (KvSnapState::written_total): the bytes every
+     * save to this file has written, this one included. Files from before the tally hold 0
+     * there, which reads as "no tally yet"; no reader ever checked the field, so writing it needs
+     * no version change and older engines read the new files as before. */
     uint64_t gen, n_entries, n_ckpts, n_sessions, reserved;
 };
 static_assert(sizeof(IdxHead) == 48, "IdxHead must be 48 bytes");
@@ -642,6 +646,12 @@ std::vector<uint8_t> build_index(uint64_t gen, const SaveSet& set, const std::ve
     return std::move(w.buf);
 }
 
+/* (local) Put the write tally into a built index's IdxHead::reserved, before its checksum. */
+void set_index_tally(std::vector<uint8_t>* idx, uint64_t total) {
+    if (idx->size() >= sizeof(IdxHead))
+        std::memcpy(idx->data() + offsetof(IdxHead, reserved), &total, sizeof(total));
+}
+
 uint64_t super_sum(const SnapSuper& sb) {
     return kvsnap_payload_sum(&sb, offsetof(SnapSuper, sb_sum));
 }
@@ -721,6 +731,7 @@ void reset_state(KvSnapState* st) {
     fresh.fail_after_step     = st->fail_after_step;
     fresh.tear_super          = st->tear_super;
     fresh.free_bytes_override = st->free_bytes_override;
+    fresh.written_total       = st->written_total;   /* (local) a tally, not generation state */
     *st = std::move(fresh);
 }
 
@@ -755,7 +766,7 @@ void commit_state(KvSnapState* st, const SaveSet& set, const Geo& g, uint64_t ge
  * zero, payloads from 8192, index last), synced, then renamed over `path`. */
 int save_full(const std::string& path, const KvSnapMeta& meta, const Geo& g, const SaveSet& set,
               const HostArena& arena, const HostArena* ck_store, uint64_t gen, uint64_t save_wall,
-              KvSnapResult* out, KvSnapState* state) {
+              uint64_t tally_base, KvSnapResult* out, KvSnapState* state) {
     std::vector<Loc> eloc(set.entries.size()), cloc(set.ckpts.size());
     uint64_t off = kSuperArea;
     for (auto& l : eloc) { l.off = off; off += g.entry_stride; }
@@ -806,10 +817,14 @@ int save_full(const std::string& path, const KvSnapMeta& meta, const Geo& g, con
         ok = w.write(src, (size_t)g.ckpt_bytes) && w.write_zeros(g.ckpt_stride - g.ckpt_bytes);
     }
     std::vector<uint8_t> idx;
-    uint64_t index_ext = 0, index_sum = 0;
+    uint64_t index_ext = 0, index_sum = 0, this_save = 0;
     if (ok) {
         idx = build_index(gen, set, eloc, cloc);
         index_ext = align_up_u64(idx.size(), kAlign);
+        /* (local) What this save hands the file: everything so far (written or staged), the
+         * padded index and one superblock slot; the same sum as `written` below. */
+        this_save = (uint64_t)(w.written + (int64_t)w.used) + index_ext + kSuperSlot;
+        set_index_tally(&idx, tally_base + this_save);
         index_sum = kvsnap_payload_sum(idx.data(), idx.size());
         ok = w.write(idx.data(), idx.size()) && w.write_zeros(index_ext - idx.size()) &&
              w.flush_stage();
@@ -845,10 +860,12 @@ int save_full(const std::string& path, const KvSnapMeta& meta, const Geo& g, con
         commit_state(state, set, g, gen, eloc, cloc, index_off, index_ext, file_bytes, live_bytes,
                      all_e, all_c);
         state->source_version = (int)kVersion2;
+        state->written_total  = tally_base + this_save;
     }
     if (out) {
         out->bytes          = (int64_t)file_bytes;
         out->bytes_written  = written;
+        out->written_total  = (int64_t)(tally_base + this_save);
         out->payload_bytes  = (int64_t)(live_bytes - index_ext);
         out->index_bytes    = (int64_t)idx.size();
         out->entries_new    = (int64_t)set.entries.size();
@@ -1108,13 +1125,18 @@ int save_delta(const std::string& path, const KvSnapMeta& meta, const Geo& g, co
     if (hook(7)) return RAD_E_IO;
 
     /* Step 8: the index of gen N+1, new and reused offsets. */
-    const std::vector<uint8_t> idx = build_index(gen, set, eloc, cloc);
+    std::vector<uint8_t> idx = build_index(gen, set, eloc, cloc);
     if ((uint64_t)idx.size() != idx_bytes) {
         RAD_ERR("kv snap: index size %llu != planned %llu (a bug); generation %llu kept",
                 (unsigned long long)idx.size(), (unsigned long long)idx_bytes,
                 (unsigned long long)st->gen);
         return RAD_E_STATE;
     }
+    /* (local) The payloads (flushed above), the padded index and one superblock slot: the same
+     * sum as out->bytes_written below. */
+    const uint64_t tally_base = st->written_total;
+    const uint64_t this_save = (uint64_t)(w.written + (int64_t)w.used) + index_ext + kSuperSlot;
+    set_index_tally(&idx, tally_base + this_save);
     const uint64_t index_sum = kvsnap_payload_sum(idx.data(), idx.size());
     ok = w.seek((int64_t)index_off) && w.write(idx.data(), idx.size()) &&
          w.write_zeros(index_ext - idx.size()) && w.flush_stage();
@@ -1171,9 +1193,11 @@ int save_delta(const std::string& path, const KvSnapMeta& meta, const Geo& g, co
     commit_state(st, set, g, gen, eloc, cloc, index_off, index_ext, new_file_bytes, new_live,
                  e_new, c_new);
     st->source_version = (int)kVersion2;
+    st->written_total  = tally_base + this_save;
     if (out) {
         out->bytes          = (int64_t)new_file_bytes;
         out->bytes_written  = w.written + (int64_t)kSuperSlot;
+        out->written_total  = (int64_t)(tally_base + this_save);
         out->payload_bytes  = (int64_t)payload_written;
         out->index_bytes    = (int64_t)idx_bytes;
         out->entries_reused = n_reused_e;
@@ -1208,6 +1232,8 @@ int kvsnap_save(const std::string& path,
 
     const uint64_t t0 = rad_mono_ns();
     const uint64_t save_wall = wall_now_ns();
+    const uint64_t tally_base = state ? state->written_total : 0;   /* (local) */
+    if (out) out->written_total = (int64_t)tally_base;
 
     SaveSet set;
     collect(meta, prefix, tiers, ck_store, t0, &set);
@@ -1255,7 +1281,8 @@ int kvsnap_save(const std::string& path,
     }
 
     const uint64_t gen = (state ? state->gen : 0) + 1;
-    const int rc = save_full(path, meta, g, set, arena, ck_store, gen, save_wall, out, state);
+    const int rc = save_full(path, meta, g, set, arena, ck_store, gen, save_wall, tally_base, out,
+                             state);
     if (rc != RAD_OK) {
         reset_state(state);
         return rc;
@@ -1308,6 +1335,7 @@ struct Parsed {
     uint64_t                 saved_wall_ns = 0;
     uint64_t                 meta_bytes = 0;
     SnapSuper                sb{};            /* v2 */
+    uint64_t                 written_total = 0;  /* v2: IdxHead::reserved, the write tally */
     std::vector<LoadEntry>   entries;
     std::vector<LoadCkpt>    ckpts;
     std::vector<LoadSession> sessions;
@@ -1503,6 +1531,7 @@ int parse_v2(const std::string& path, const KvSnapMeta& meta, DirectFile& df, in
         RAD_WARN("kv snap: %s index header invalid; starting cold", path.c_str());
         return RAD_E_FORMAT;
     }
+    ps->written_total = h.reserved;
     const uint64_t erec = sizeof(IdxEntry) + 4ull * (uint64_t)meta.block_size;
     if (h.n_entries > sb.index_bytes / erec || h.n_ckpts > sb.index_bytes / sizeof(IdxCkpt) ||
         h.n_sessions > sb.index_bytes || (h.n_ckpts > 0 && meta.ckpt_bytes <= 0)) {
@@ -1573,6 +1602,7 @@ int kvsnap_load(const std::string& path,
                 KvSnapState* state) {
     if (out) *out = KvSnapResult{};
     reset_state(state);
+    if (state) state->written_total = 0;   /* (local) the file's tally, if any, replaces it */
     if (path.empty() || !prefix || !tiers || !prefix->enabled() || !tiers->host_on())
         return RAD_E_INVAL;
 
@@ -1949,6 +1979,7 @@ int kvsnap_load(const std::string& path,
             live_bytes += ix;
             std::sort(state->live.begin(), state->live.end());
             state->live_bytes = live_bytes;
+            state->written_total = ps.written_total;
         }
     }
 
@@ -1962,6 +1993,7 @@ int kvsnap_load(const std::string& path,
         out->spans            = (int64_t)spans.size();
         out->version          = ps.version;
         out->gen              = ps.version == (int)kVersion2 ? ps.sb.gen : 0;
+        out->written_total    = ps.version == (int)kVersion2 ? (int64_t)ps.written_total : 0;
         out->file_bytes       = ps.version == (int)kVersion2 ? (int64_t)ps.sb.file_bytes : file_size;
         out->seconds          = (double)(rad_mono_ns() - t0) * 1e-9;
     }

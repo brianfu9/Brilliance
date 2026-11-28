@@ -90,6 +90,8 @@ struct SchedMetrics {
     int64_t hit_cut_tokens = 0;
     /* Host-tier restores the pool could not hold whole (rad::SchedMetrics::prefix_restore_cuts). */
     int64_t prefix_restore_cuts = 0;
+    /* (local) Checkpoint restores and the non-tip ones (rad::SchedMetrics::ckpt_restores). */
+    int64_t ckpt_restores = 0, ckpt_restores_non_tip = 0;
     /* Removed by --prefix-cache-ttl, cumulative. Not evictions: nothing wanted the memory. */
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;
     int64_t prefix_released = 0, prefix_ckpt_released = 0;

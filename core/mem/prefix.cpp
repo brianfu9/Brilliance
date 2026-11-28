@@ -488,6 +488,8 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     }
     hit.n_linear_tokens = (int32_t)best->second.pos;
     hit.checkpoint_slot = best->second.slot;
+    /* Before take_over: it moves this snapshot under `session`, where it may become the tip. */
+    hit.ckpt_non_tip = below_valid_tip(best->second);
     best->second.used = best->second.resumed = ++clock_;
     best->second.used_ns = now;
     handed_.push_back(best->first);
@@ -1302,6 +1304,18 @@ bool PrefixCache::is_tip(const Ckpt& c) const {
         if (e != ck_by_prefix_.end() && e->second.pos > c.pos) return false;
     }
     return true;
+}
+
+bool PrefixCache::below_valid_tip(const Ckpt& c) const {
+    auto s = ck_by_session_.find(c.session);
+    if (s == ck_by_session_.end()) return false;
+    for (const BlockHash& h : s->second) {
+        auto e = ck_by_prefix_.find(h);
+        if (e != ck_by_prefix_.end() && e->second.valid && e->second.slot >= 0 &&
+            e->second.pos > c.pos)
+            return true;
+    }
+    return false;
 }
 
 double PrefixCache::idle_s(uint64_t used_ns) {

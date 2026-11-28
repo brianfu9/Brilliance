@@ -2413,6 +2413,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         r.n_cached = reuse;
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
+        s.ckpt_non_tip = s.ckpt_src >= 0 && h.ckpt_non_tip;
         s.hit_attn = h.n_attn_tokens;
     }
 
@@ -2534,6 +2535,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             m_.linear_cached_tokens += r.n_cached;
             if (s.hit_attn > r.n_cached) m_.hit_cut_tokens += s.hit_attn - r.n_cached;
             if (s.restore_cut) ++m_.prefix_restore_cuts;
+            if (s.ckpt_src >= 0) {
+                ++m_.ckpt_restores;
+                if (s.ckpt_non_tip) ++m_.ckpt_restores_non_tip;
+            }
             switch (s.hit_cut) {
                 case SchedReq::HitCut::NoSnapshot: ++m_.hit_cut_no_snapshot; break;
                 case SchedReq::HitCut::Window:     ++m_.hit_cut_window;      break;

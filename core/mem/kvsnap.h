@@ -59,6 +59,9 @@ struct KvSnapResult {
     uint64_t    gen = 0;
     int         version = 0;
     std::string full_reason;           /* save: "v1", "no-state", "gen-mismatch", "compaction", ... */
+    /* (local) The write tally (KvSnapState::written_total): save, after this save; load, what the
+     * v2 file carried (0 for v1, or a v2 file written before the tally). */
+    int64_t     written_total = 0;
 };
 
 /* (local) What the engine knows about the v2 generation on disk, from the last load or save. One
@@ -75,6 +78,12 @@ struct KvSnapState {
      * caller sets the bit only while the key still holds that slot. */
     std::vector<std::pair<BlockHash, int32_t>> synced_entries, synced_ckpts;
     int      source_version = 0;       /* format of the file last loaded or saved (1 or 2), 0 if none */
+    /* (local) Write tally: bytes every successful save to this file has written (payload, index,
+     * superblock slot), this process's and, via IdxHead::reserved, earlier runs'. A load sets it
+     * from the file (0 when the file has none or does not load); a save adds what it wrote and
+     * stores the sum in the index; reset_state keeps it, so a failed or full save does not lose
+     * it. A save that fails after writing does not count its bytes. */
+    uint64_t written_total = 0;
 
     /* A delta save hashes up to this many reused slots and compares them with the index: a
      * mismatch means a missed clear of the bit, and the save becomes a full save. 0 disables. */

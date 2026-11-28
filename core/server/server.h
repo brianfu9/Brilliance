@@ -76,6 +76,11 @@ struct Deps {
      * none, and /stats omits the field). */
     std::function<int(int64_t* out, int n)> mailbox_counters;
 
+    /* (local) The KV snapshot write tally (core/mem/kvsnap.h): bytes written by every successful
+     * save to --prefix-cache-file, cumulative across runs when the file carried a tally, and the
+     * saves this engine made. Absent, /stats omits both fields. */
+    std::function<void(int64_t* written_bytes_total, int64_t* saves)> kvsnap_tally;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on

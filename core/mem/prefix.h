@@ -132,6 +132,12 @@ struct CacheHit {
      * enough: the next could be the same conversation going on. A snapshot there serves every
      * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
     int32_t branch_at       = 0;
+    /* (local) The snapshot handed out (checkpoint_slot >= 0) is NOT the deepest of its session
+     * chain: at lookup time, before the lookup's take_over moves it, the session that owns it
+     * (Ckpt::session) holds another valid (committed) snapshot at a strictly greater position. An
+     * uncommitted reservation does not count, since no lookup could resume from it. False when no
+     * snapshot was handed out. Observability only (Scheduler: SchedMetrics::ckpt_restores_non_tip). */
+    bool    ckpt_non_tip    = false;
 };
 
 /* Ends a hit early on purpose: at or below `tokens`, on a block and (with recurrent state) on the
@@ -622,6 +628,9 @@ private:
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a
      * monotonic stamp. */
     bool is_tip(const Ckpt& c) const;
+    /* (local) CacheHit::ckpt_non_tip's rule: another valid snapshot of `c`'s session lies deeper.
+     * Walks the session's index entry, so lookup calls it only when it hands out a snapshot. */
+    bool below_valid_tip(const Ckpt& c) const;
     /* The deepest valid snapshot on the chain `hs` at or below `limit` tokens; end() if none.
      * Checkpoints sit on any block boundary (the interval or a prompt's tail), so this probes the
      * distinct snapshot positions deepest-first (ck_positions_) rather than either every snapshot

@@ -187,6 +187,13 @@ struct SchedMetrics {
     /* Restores from the host tier the pool could not hold whole, even after giving up the VRAM
      * copies of other conversations, counted once per admission (RestoreResult::Cut). */
     int64_t prefix_restore_cuts = 0;
+    /* (local) Admissions that restore linear state from a checkpoint (ckpt_src >= 0 when the
+     * admission succeeds), and of those, the ones whose checkpoint was not the deepest of its
+     * session chain at lookup time (CacheHit::ckpt_non_tip: the owning session held a deeper
+     * valid snapshot). Counted once per admission with the hit accounting, not per lookup, so a
+     * refused-and-retried admission counts once. */
+    int64_t ckpt_restores = 0;
+    int64_t ckpt_restores_non_tip = 0;
     /* Tokens of context held only by the cache, i.e. what eviction would free. Excludes blocks
      * shared with a running sequence. Same token axis as the paged groups, so comparable with
      * kv_tokens_used. */

@@ -90,6 +90,15 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
         subsets((int)cards.size(), tp, &sets);
     }
 
+    /* (local) An exclusive-group partner leaves for this load whatever its priority, but not while
+     * it is held: `keep` (a quantum, swap-hold or idle grace, Fleet::swap_held) and `pin` bind it as
+     * they bind a model that may leave by choice. The caller waits and asks again. */
+    for (const Resident& r : residents)
+        if (is_forced(r) && (r.keep || r.pin)) {
+            *why = "a model of its exclusive group is " + std::string(r.pin ? "pinned" : "at work (swap-hold)");
+            return false;
+        }
+
     bool found = false;
     std::tuple<int64_t, int, int, size_t> best{};
     int64_t short_best = INT64_MAX;

@@ -230,6 +230,19 @@ TEST(a_model_loads_where_it_displaces_least) {
     res[0].pin = true;
     CHECK(!fleet::plan_room(cards, res, 2, 10 * G, 5, {}, {}, nullptr, &p, &why));
     res[0].pin = false;
+    /* (local) An exclusive partner is forced out for the load, unless it is held or pinned. */
+    {
+        std::vector<CardRoom> fc2 = { { 0, 2 * G } };
+        std::vector<Resident> fr = { { 0, { 0 }, 28 * G, 5, false, false, true, 0, 5 } };
+        CHECK(fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+        CHECK(p.victims == std::vector<size_t>({ 0 }));
+        fr[0].keep = true;
+        CHECK(!fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+        CHECK(why.find("swap-hold") != std::string::npos);
+        fr[0].keep = false;
+        fr[0].pin = true;
+        CHECK(!fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+    }
     /* The idle one leaves before the busy one, then the cheaper one to bring back. */
     cards = { { 0, 0 } };
     res = { { 0, { 0 }, 10 * G, 0, false, false, true, 100, 5 },
@@ -393,6 +406,10 @@ TEST(scheduler_cards_and_groups) {
     CHECK(refused("scheduler: {swap-hold: forever}\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("scheduler: {swap-hold: 120s}\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("scheduler: {load-timeout: 30s, swap-hold: 60s}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK_EQ(off.idle_grace_ms, 0);   /* (local) idle-grace: off unless the file sets it */
+    fleet::FleetConfig grace;
+    CHECK_EQ(yload("scheduler: {load-timeout: 15m, swap-hold: 10m, idle-grace: 45s}\nmodels:\n  a: {model: /m/a.rad}\n", &grace), RAD_OK);
+    CHECK_EQ(grace.idle_grace_ms, 45000);
     fleet::FleetConfig slow;
     CHECK_EQ(yload("scheduler: {stuck-exit: 5m}\nmodels:\n  a: {model: /m/a.rad}\n", &slow), RAD_OK);
     CHECK_EQ(slow.stuck_exit_ms, 300000);

@@ -10389,6 +10389,109 @@ TEST(kvsnap_compaction) {
     std::filesystem::remove(path, ec);
 }
 
+/* (local) --prefix-cache-file-checkpoints tips keeps the deepest checkpoint on each saved session
+ * chain. Session 1's chain holds both checkpoints (64 and 128), so 64 is left out; once session 2
+ * names a chain that ends at block 4, 64 is that chain's tip and is kept. */
+TEST(kvsnap_tips_keeps_the_deepest_checkpoint_on_each_chain) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r).size(), 8u);
+        KvSnapMeta m = r.meta();
+        m.ckpt_tips = true;
+        const std::string path = snap_tmp("tips1");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, &r.f.ck, &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 1ll);
+        CHECK_EQ(s.ckpts_dropped, 1ll);
+        CHECK_EQ(s.ckpts_orphan, 0ll);
+        CHECK_EQ(st.synced_ckpts.size(), 1u);
+
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(), RAD_OK);
+        KvSnapResult l{};
+        REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, &r2.f.ck, &l), RAD_OK);
+        CHECK_EQ(l.entries, 8ll);
+        CHECK_EQ(l.ckpts, 1ll);
+        std::unordered_map<BlockHash, uint8_t, BlockHashHash> tip;
+        for (const auto& kv : r.cpat) if (kv.second == 0xA5) tip.insert(kv);
+        CHECK_EQ(r2.matching({}, tip), 1ll);               /* the 128 tip, byte for byte */
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        const std::vector<BlockHash> hs = gen1_content(r);
+        REQUIRE_EQ(hs.size(), 8u);
+        /* Session 2 shares the first 4 blocks, then goes its own way for 2 more with no
+         * checkpoint of its own: 64 is the deepest on its chain. */
+        std::vector<int32_t> toks = tok_run(9000, 64);
+        const auto tail = tok_run(7000, 32);
+        toks.insert(toks.end(), tail.begin(), tail.end());
+        publish(r.f, 2, toks, (int64_t)toks.size());
+        const std::vector<BlockHash> branch = chain_of(toks);
+        REQUIRE_EQ(branch.size(), 6u);
+        CHECK(branch[3] == hs[3]);
+        r.t.note_session(2, branch, (int64_t)toks.size(), rad_mono_ns(), "conv-branch");
+        CHECK_EQ(r.write_back(0x40), 2ll);
+        KvSnapMeta m = r.meta();
+        m.ckpt_tips = true;
+        const std::string path = snap_tmp("tips2");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, &r.f.ck, &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 2ll);
+        CHECK_EQ(s.ckpts_dropped, 0ll);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    {
+        /* Off (the default): every valid checkpoint, as before. */
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r).size(), 8u);
+        const std::string path = snap_tmp("tips0");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, &r.f.ck, &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 2ll);
+        CHECK_EQ(s.ckpts_dropped, 0ll);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
+
+/* (local) --prefix-cache-file-compact: the same rewrites that compact the file at 150 % stay
+ * deltas at 1000 %. */
+TEST(kvsnap_compact_pct_moves_the_rewrite_limit) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("compactpct");
+    SnapRig r;
+    REQUIRE_EQ(r.build(32), RAD_OK);
+    const auto hs = r.add_chain(1, 9000, 10, 0x10);
+    REQUIRE_EQ(hs.size(), 10u);
+    KvSnapMeta m = r.meta();
+    m.compact_pct = 1000;
+    KvSnapState st;
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, &r.f.ck, &s, &st), RAD_OK);
+    r.mark(st);
+    for (int round = 0; round < 8; ++round) {
+        r.rebound(hs[(size_t)(2 * round) % 10], (uint8_t)(0x80 + 2 * round));
+        r.rebound(hs[(size_t)(2 * round + 1) % 10], (uint8_t)(0x81 + 2 * round));
+        KvSnapResult d{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, &r.f.ck, &d, &st), RAD_OK);
+        r.mark(st);
+        CHECK_EQ(d.full_reason, std::string(""));
+        CHECK((d.file_bytes - 8192) * 100 <= d.live_bytes * 1000);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(kvsnap_fingerprint_change_forces_full) {
     if (!host_backend_or_skip("kvsnap host arena")) return;
     const std::string path = snap_tmp("fp");

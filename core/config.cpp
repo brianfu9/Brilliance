@@ -207,6 +207,14 @@ static const Flag g_flags[] = {
     "                                    is wanted" },
     { "--prefix-cache-file",  "PATH",   "save live host KV blocks and linear-state checkpoints to PATH\n"
     "                                    on clean unload/shutdown and restore them on next load (local)" },
+    { "--prefix-cache-file-checkpoints", "MODE", "all or tips: which checkpoints --prefix-cache-file keeps: all valid\n"
+    "                                    ones (default), or tips: the deepest on each saved session\n"
+    "                                    chain. Fewer bytes per save; a restored turn that branches\n"
+    "                                    below a tip re-prefills from the next lower point (local)" },
+    { "--prefix-cache-file-compact", "PCT", "rewrite the whole --prefix-cache-file once a delta save\n"
+    "                                    would make it larger than PCT percent of its live bytes\n"
+    "                                    (default 150, 110..1000). Higher: fewer full rewrites,\n"
+    "                                    more dead space on the drive (local)" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -991,6 +999,18 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-file"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_file = v; }
+        else if (S("--prefix-cache-file-checkpoints")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!std::strcmp(v, "all"))       c->prefix_cache_file_tips = false;
+            else if (!std::strcmp(v, "tips")) c->prefix_cache_file_tips = true;
+            else {
+                RAD_ERR("--prefix-cache-file-checkpoints '%s' is not one of all, tips", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--prefix-cache-file-compact")) {
+            if (!num(110, 1000, &c->prefix_cache_file_compact_pct)) return RAD_E_INVAL;
+        }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -2038,6 +2058,10 @@ const ShowRow kShow[] = {
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
     { "--prefix-cache-file",  [](const Config& c) { return or_none(c.prefix_cache_file, "off"); } },
+    { "--prefix-cache-file-checkpoints", [](const Config& c) {
+          return std::string(c.prefix_cache_file_tips ? "tips" : "all"); } },
+    { "--prefix-cache-file-compact", [](const Config& c) {
+          return num(c.prefix_cache_file_compact_pct) + " %"; } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

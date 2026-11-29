@@ -1240,6 +1240,12 @@ struct Config {
     /* (local) Save-on-unload / load-on-bringup snapshot file for the host prefix cache and
      * linear-state checkpoints. Empty is off. */
     std::string prefix_cache_file;
+    /* (local) Which checkpoints the file keeps: false = every valid one, true = the deepest on
+     * each saved session chain only (--prefix-cache-file-checkpoints tips). */
+    bool    prefix_cache_file_tips = false;
+    /* (local) A delta save rewrites the whole file once it would exceed this percent of its live
+     * bytes (--prefix-cache-file-compact). Higher: fewer full rewrites, more dead space on disk. */
+    int64_t prefix_cache_file_compact_pct = 150;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

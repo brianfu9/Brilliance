@@ -3348,6 +3348,8 @@ void Engine::save_prefix_cache() {
         (void)lead.prefix.expire(rad_mono_ns(), (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
 
     kvsnap_meta_.ttl_s = cfg_.prefix_cache_ttl;
+    kvsnap_meta_.ckpt_tips   = cfg_.prefix_cache_file_tips;          /* (local) */
+    kvsnap_meta_.compact_pct = cfg_.prefix_cache_file_compact_pct;   /* (local) */
     KvSnapResult res{};
     const uint64_t prev_gen = snap_state_.gen;
     /* (local) A failure since the restore reset snap_state_, the tally with it. */
@@ -3376,6 +3378,13 @@ void Engine::save_prefix_cache() {
         }
         const std::string tally = humanb(snap_written_total_.load(std::memory_order_relaxed)) +
                                   " since " + snap_tally_since_;
+        /* (local) What --prefix-cache-file-checkpoints tips left out of this save. */
+        if (kvsnap_meta_.ckpt_tips && (res.ckpts_dropped > 0 || res.ckpts_orphan > 0))
+            RAD_INFO("kv snap: checkpoints: kept %lld chain tip(s), left out %lld below a tip "
+                     "(%s), kept %lld on no saved chain",
+                     (long long)(res.ckpts - res.ckpts_orphan), (long long)res.ckpts_dropped,
+                     humanb(res.ckpts_dropped * kvsnap_meta_.ckpt_bytes).c_str(),
+                     (long long)res.ckpts_orphan);
         if (res.entries == 0 && res.ckpts == 0)
             RAD_INFO("kv snap: cache empty on unload; cleared %s", cfg_.prefix_cache_file.c_str());
         else if (!res.full_reason.empty())

@@ -463,6 +463,7 @@ struct SaveSet {
     std::vector<SaveEntry>   entries;
     std::vector<SaveCkpt>    ckpts;
     std::vector<SaveSession> sessions;
+    int64_t ckpts_dropped = 0, ckpts_orphan = 0;   /* (local) KvSnapMeta::ckpt_tips */
 };
 
 /* (local) The v2 extent sizes of one model. */
@@ -550,6 +551,33 @@ void collect(const KvSnapMeta& meta, const PrefixCache& prefix, const IdleTiers&
             sc.resumed     = c.resumed;
             sc.synced      = c.snap_synced;
             ckpts.push_back(sc);
+        }
+        /* (local) --prefix-cache-file-checkpoints tips: keep the deepest checkpoint on each
+         * session chain (the saved run of it, as the session records below cut it). Sessions are
+         * request ids, so "deepest per session id" would keep a retried request's dead tip and
+         * drop nothing useful; matching by chain keys finds the leaf of each conversation. A
+         * checkpoint on no saved chain is kept: nothing shows a deeper one replaces it. */
+        if (meta.ckpt_tips && !ckpts.empty() && meta.block_size > 0) {
+            std::vector<char> keep(ckpts.size(), 0), on_chain(ckpts.size(), 0);
+            for (const auto& s : tier_sessions) {
+                size_t n = 0;
+                while (n < s.chain.size() && saved_keys.count(s.chain[n])) ++n;
+                int64_t best = -1;
+                for (size_t i = 0; i < ckpts.size(); ++i) {
+                    const int64_t b = ckpts[i].pos / meta.block_size - 1;
+                    if (b < 0 || (size_t)b >= n || !(s.chain[(size_t)b] == ckpts[i].prefix)) continue;
+                    on_chain[i] = 1;
+                    if (best < 0 || ckpts[i].pos > ckpts[(size_t)best].pos) best = (int64_t)i;
+                }
+                if (best >= 0) keep[(size_t)best] = 1;
+            }
+            size_t w = 0;
+            for (size_t i = 0; i < ckpts.size(); ++i) {
+                if (!on_chain[i]) { ++set->ckpts_orphan; keep[i] = 1; }
+                if (keep[i]) ckpts[w++] = ckpts[i];
+                else ++set->ckpts_dropped;
+            }
+            ckpts.resize(w);
         }
         std::sort(ckpts.begin(), ckpts.end(), [](const SaveCkpt& a, const SaveCkpt& b) {
             return a.used > b.used;
@@ -1071,7 +1099,8 @@ int save_delta(const std::string& path, const KvSnapMeta& meta, const Geo& g, co
 
     /* The only full-save rule besides a mismatch: the new generation's file would exceed 1.5 x its
      * live bytes (the superblock area not counted), so a rewrite compacts it. */
-    if ((new_file_bytes - kSuperArea) * 2 > new_live * 3) {
+    /* (local) The limit is KvSnapMeta::compact_pct (--prefix-cache-file-compact), 150 upstream. */
+    if ((new_file_bytes - kSuperArea) * 100 > new_live * (uint64_t)meta.compact_pct) {
         df.close();
         *reason = "compaction";
         return kNeedFull;
@@ -1237,6 +1266,7 @@ int kvsnap_save(const std::string& path,
 
     SaveSet set;
     collect(meta, prefix, tiers, ck_store, t0, &set);
+    if (out) { out->ckpts_dropped = set.ckpts_dropped; out->ckpts_orphan = set.ckpts_orphan; }
 
     if (set.entries.empty() && set.ckpts.empty()) {
         std::error_code ec;

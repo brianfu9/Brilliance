@@ -736,6 +736,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
+        { "--prefix-cache-file-checkpoints", { "tips" } }, { "--prefix-cache-file-compact", { "200" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },

@@ -10808,7 +10808,7 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
         REQUIRE_EQ(gen1_content(r1).size(), 8u);
         KvSnapState st;
         KvSnapResult s1{};
-        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, &r1.f.ck, &s1, &st), RAD_OK);
+        REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &s1, &st), RAD_OK);
         CHECK(s1.bytes_written > 0);
         CHECK_EQ(s1.written_total, s1.bytes_written);
         CHECK_EQ((int64_t)st.written_total, s1.bytes_written);
@@ -10821,12 +10821,12 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
     REQUIRE_EQ(r2.build(), RAD_OK);
     KvSnapState st;
     KvSnapResult l{};
-    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, &r2.f.ck, &l, &st), RAD_OK);
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l, &st), RAD_OK);
     CHECK_EQ(l.written_total, t1);
     CHECK_EQ((int64_t)st.written_total, t1);
     REQUIRE_EQ(r2.add_chain(2, 30000, 2, 0x60).size(), 2u);
     KvSnapResult d{};
-    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, &r2.f.ck, &d, &st), RAD_OK);
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &d, &st), RAD_OK);
     CHECK_EQ(d.full_reason, std::string(""));
     CHECK_EQ(d.written_total, t1 + d.bytes_written);
     CHECK_EQ((int64_t)file_u64(path, (int64_t)index_off_of(path, d.gen) + 40), d.written_total);
@@ -10837,7 +10837,7 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
     st.valid = false;
     st.source_version = 0;
     KvSnapResult full{};
-    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, &r2.f.ck, &full, &st), RAD_OK);
+    REQUIRE_EQ(kvsnap_save(path, r2.meta(), r2.f.pc, r2.t, r2.f.ck.mem_arena(), &full, &st), RAD_OK);
     CHECK_EQ(full.full_reason, std::string("no-state"));
     CHECK_EQ(full.written_total, t2 + full.bytes_written);
     const uint64_t gen_full = full.gen;
@@ -10850,12 +10850,12 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
         KvSnapState s3;
         s3.written_total = 12345;              /* a load replaces whatever the state held */
         KvSnapResult l3{};
-        REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, &r3.f.ck, &l3, &s3), RAD_OK);
+        REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), &l3, &s3), RAD_OK);
         CHECK_EQ(l3.entries, 10ll);
         CHECK_EQ(l3.written_total, 0ll);
         CHECK_EQ(s3.written_total, 0ull);
         KvSnapResult z{};
-        REQUIRE_EQ(kvsnap_save(path, r3.meta(), r3.f.pc, r3.t, &r3.f.ck, &z, &s3), RAD_OK);
+        REQUIRE_EQ(kvsnap_save(path, r3.meta(), r3.f.pc, r3.t, r3.f.ck.mem_arena(), &z, &s3), RAD_OK);
         CHECK_EQ(z.written_total, z.bytes_written);
     }
 
@@ -10866,7 +10866,7 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
             SnapRig r4;
             REQUIRE_EQ(r4.build(), RAD_OK);
             KvSnapResult l4{};
-            REQUIRE_EQ(kvsnap_load(path, r4.meta(), &r4.f.pc, &r4.t, &r4.f.ck, &l4), RAD_OK);
+            REQUIRE_EQ(kvsnap_load(path, r4.meta(), &r4.f.pc, &r4.t, r4.f.ck.mem_arena(), &l4), RAD_OK);
             gen = l4.gen;
         }
         const uint64_t junk = 0xdeadbeefcafef00dull;
@@ -10876,12 +10876,12 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
         KvSnapState s5;
         s5.written_total = 999;
         KvSnapResult l5{};
-        CHECK_EQ(kvsnap_load(path, r5.meta(), &r5.f.pc, &r5.t, &r5.f.ck, &l5, &s5), RAD_E_FORMAT);
+        CHECK_EQ(kvsnap_load(path, r5.meta(), &r5.f.pc, &r5.t, r5.f.ck.mem_arena(), &l5, &s5), RAD_E_FORMAT);
         CHECK_EQ(s5.written_total, 0ull);
         CHECK(!s5.valid);
         REQUIRE_EQ(gen1_content(r5).size(), 8u);
         KvSnapResult s6{};
-        REQUIRE_EQ(kvsnap_save(path, r5.meta(), r5.f.pc, r5.t, &r5.f.ck, &s6, &s5), RAD_OK);
+        REQUIRE_EQ(kvsnap_save(path, r5.meta(), r5.f.pc, r5.t, r5.f.ck.mem_arena(), &s6, &s5), RAD_OK);
         CHECK_EQ(s6.written_total, s6.bytes_written);
     }
 
@@ -10892,7 +10892,7 @@ TEST(kvsnap_write_tally_persists_in_the_index_header) {
     REQUIRE_EQ(r6.build(), RAD_OK);
     KvSnapState s7;
     s7.written_total = 5;
-    CHECK_EQ(kvsnap_load(path, r6.meta(), &r6.f.pc, &r6.t, &r6.f.ck, nullptr, &s7), RAD_E_NOTFOUND);
+    CHECK_EQ(kvsnap_load(path, r6.meta(), &r6.f.pc, &r6.t, r6.f.ck.mem_arena(), nullptr, &s7), RAD_E_NOTFOUND);
     CHECK_EQ(s7.written_total, 0ull);
 }
 
@@ -11132,6 +11132,109 @@ TEST(kvsnap_compaction) {
     REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
     CHECK_EQ(l.entries, 10ll);
     CHECK_EQ(r2.matching(r.pat, {}), 10ll);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+/* (local) --prefix-cache-file-checkpoints tips keeps the deepest checkpoint on each saved session
+ * chain. Session 1's chain holds both checkpoints (64 and 128), so 64 is left out; once session 2
+ * names a chain that ends at block 4, 64 is that chain's tip and is kept. */
+TEST(kvsnap_tips_keeps_the_deepest_checkpoint_on_each_chain) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r).size(), 8u);
+        KvSnapMeta m = r.meta();
+        m.ckpt_tips = true;
+        const std::string path = snap_tmp("tips1");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 1ll);
+        CHECK_EQ(s.ckpts_dropped, 1ll);
+        CHECK_EQ(s.ckpts_orphan, 0ll);
+        CHECK_EQ(st.synced_ckpts.size(), 1u);
+
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(), RAD_OK);
+        KvSnapResult l{};
+        REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+        CHECK_EQ(l.entries, 8ll);
+        CHECK_EQ(l.ckpts, 1ll);
+        std::unordered_map<BlockHash, uint8_t, BlockHashHash> tip;
+        for (const auto& kv : r.cpat) if (kv.second == 0xA5) tip.insert(kv);
+        CHECK_EQ(r2.matching({}, tip), 1ll);               /* the 128 tip, byte for byte */
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    {
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        const std::vector<BlockHash> hs = gen1_content(r);
+        REQUIRE_EQ(hs.size(), 8u);
+        /* Session 2 shares the first 4 blocks, then goes its own way for 2 more with no
+         * checkpoint of its own: 64 is the deepest on its chain. */
+        std::vector<int32_t> toks = tok_run(9000, 64);
+        const auto tail = tok_run(7000, 32);
+        toks.insert(toks.end(), tail.begin(), tail.end());
+        publish(r.f, 2, toks, (int64_t)toks.size());
+        const std::vector<BlockHash> branch = chain_of(toks);
+        REQUIRE_EQ(branch.size(), 6u);
+        CHECK(branch[3] == hs[3]);
+        r.t.note_session(2, branch, (int64_t)toks.size(), rad_mono_ns(), "conv-branch");
+        CHECK_EQ(r.write_back(0x40), 2ll);
+        KvSnapMeta m = r.meta();
+        m.ckpt_tips = true;
+        const std::string path = snap_tmp("tips2");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 2ll);
+        CHECK_EQ(s.ckpts_dropped, 0ll);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    {
+        /* Off (the default): every valid checkpoint, as before. */
+        SnapRig r;
+        REQUIRE_EQ(r.build(), RAD_OK);
+        REQUIRE_EQ(gen1_content(r).size(), 8u);
+        const std::string path = snap_tmp("tips0");
+        KvSnapState st;
+        KvSnapResult s{};
+        REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+        CHECK_EQ(s.ckpts, 2ll);
+        CHECK_EQ(s.ckpts_dropped, 0ll);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
+
+/* (local) --prefix-cache-file-compact: the same rewrites that compact the file at 150 % stay
+ * deltas at 1000 %. */
+TEST(kvsnap_compact_pct_moves_the_rewrite_limit) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("compactpct");
+    SnapRig r;
+    REQUIRE_EQ(r.build(32), RAD_OK);
+    const auto hs = r.add_chain(1, 9000, 10, 0x10);
+    REQUIRE_EQ(hs.size(), 10u);
+    KvSnapMeta m = r.meta();
+    m.compact_pct = 1000;
+    KvSnapState st;
+    KvSnapResult s{};
+    REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
+    r.mark(st);
+    for (int round = 0; round < 8; ++round) {
+        r.rebound(hs[(size_t)(2 * round) % 10], (uint8_t)(0x80 + 2 * round));
+        r.rebound(hs[(size_t)(2 * round + 1) % 10], (uint8_t)(0x81 + 2 * round));
+        KvSnapResult d{};
+        REQUIRE_EQ(kvsnap_save(path, m, r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_OK);
+        r.mark(st);
+        CHECK_EQ(d.full_reason, std::string(""));
+        CHECK((d.file_bytes - 8192) * 100 <= d.live_bytes * 1000);
+    }
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }

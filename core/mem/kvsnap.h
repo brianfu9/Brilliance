@@ -32,6 +32,8 @@ struct KvSnapMeta {
     int64_t  ckpt_bytes = 0;
     int64_t  checkpoint_interval = 0;
     int64_t  ttl_s = 0;            /* > 0: expire items older than ttl_s on load */
+    bool     ckpt_tips = false;    /* (local) save only the deepest checkpoint on each session chain */
+    int64_t  compact_pct = 150;    /* (local) full rewrite when file > compact_pct % of live bytes */
 };
 
 struct KvSnapResult {
@@ -62,6 +64,10 @@ struct KvSnapResult {
     /* (local) The write tally (KvSnapState::written_total): save, after this save; load, what the
      * v2 file carried (0 for v1, or a v2 file written before the tally). */
     int64_t     written_total = 0;
+    /* (local) Save: checkpoints left out by KvSnapMeta::ckpt_tips (below a deeper one on every
+     * session chain that holds them), and checkpoints on no saved chain (kept). */
+    int64_t     ckpts_dropped = 0;
+    int64_t     ckpts_orphan = 0;
 };
 
 /* (local) What the engine knows about the v2 generation on disk, from the last load or save. One

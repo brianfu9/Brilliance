@@ -947,6 +947,20 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    writes), not deleted. kvsnap owns the file and refuses\n"
                 "                                    to start together with --prefix-cache-save",
                 &Config::prefix_cache_file, "off"),
+        opt_bool("--prefix-cache-file-checkpoints", "MODE",
+                "all or tips: which checkpoints --prefix-cache-file keeps: all\n"
+                "                                    valid ones (default), or tips: the deepest on each saved\n"
+                "                                    session chain. Fewer bytes per save; a restored turn that\n"
+                "                                    branches below a tip re-prefills from the next lower point\n"
+                "                                    (local)",
+                &Config::prefix_cache_file_tips, "tips", "all", "all or tips"),
+        opt_int("--prefix-cache-file-compact", "PCT",
+                "rewrite the whole --prefix-cache-file once a delta save would\n"
+                "                                    make it larger than PCT percent of its live bytes (default\n"
+                "                                    150, 110..1000). Higher: fewer full rewrites, more dead\n"
+                "                                    space on the drive (local)",
+                &Config::prefix_cache_file_compact_pct, 110, 1000,
+                [](const Config& c) { return num_s(c.prefix_cache_file_compact_pct) + " %"; }),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"

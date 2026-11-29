@@ -7050,6 +7050,21 @@ int Engine::configure_kv() {
                     kvsnap_meta_.ckpt_bytes          = ck_slot_bytes;
                     kvsnap_meta_.checkpoint_interval = geo_.checkpoint_interval;
                     kvsnap_meta_.ttl_s               = cfg_.prefix_cache_ttl;
+                    kvsnap_meta_.ckpt_tips           = cfg_.prefix_cache_file_tips;
+                    kvsnap_meta_.compact_pct         = cfg_.prefix_cache_file_compact_pct;
+                    /* (local) What a block drafter's window would add to each checkpoint slot if
+                     * it rode there (KVGroupPlan::win_snap); off on a model with linear state. */
+                    for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+                        if (p.drafter && p.kind == RAD_KV_WINDOW && p.window_blocks > 0)
+                            RAD_INFO("kv snap: drafter window %s: %lld block(s) x %s = %s a "
+                                     "checkpoint (%s; slot now %s)", p.name.c_str(),
+                                     (long long)p.window_blocks, humanb(p.bytes_per_block).c_str(),
+                                     humanb(p.window_blocks * p.bytes_per_block).c_str(),
+                                     p.win_snap ? "in the slot" : "not in the slot",
+                                     humanb(ck_slot_bytes).c_str());
+                    RAD_INFO("kv snap: file keeps %s checkpoints; full rewrite above %lld %% of "
+                             "live bytes", cfg_.prefix_cache_file_tips ? "chain-tip" : "all",
+                             (long long)cfg_.prefix_cache_file_compact_pct);
                     kvsnap_load_file();
                 }
             }

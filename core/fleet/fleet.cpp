@@ -12,6 +12,7 @@
 #include "server/metrics.h"
 #include "util/stallwatch.h"
 #include "util/stoplog.h"
+#include "util/disk_writes.h"
 
 #include "rad_device.h"
 #include "device/device.h"
@@ -3674,7 +3675,12 @@ json Fleet::disk_status() {
     namespace fs = std::filesystem;
     std::lock_guard<std::mutex> dk(disk_mu_);
     const auto now = std::chrono::steady_clock::now();
-    if (!disk_cache_.is_null() && now - disk_at_ < std::chrono::seconds(60)) return disk_cache_;
+    if (!disk_cache_.is_null() && now - disk_at_ < std::chrono::seconds(60)) {
+        /* The scan waits a minute; the write ledger is a map read, so it is always current. */
+        json d = disk_cache_;
+        d["writes"] = disk_writes::report(90);
+        return d;
+    }
     disk_at_ = now;
 
     std::vector<std::pair<std::string, std::string>> snaps;   /* model, prefix-cache file */
@@ -3715,8 +3721,10 @@ json Fleet::disk_status() {
     }
     if (md && *md && volume_of(md) == vol && dir_bytes(md, "", &n))
         parts.push_back({ { "key", "media" }, { "label", "Media output" }, { "bytes", n }, { "path", std::string(md) } });
+    (void)disk_writes::flush();
     disk_cache_ = { { "volume", vol }, { "total_bytes", (int64_t)sp.capacity },
                     { "free_bytes", (int64_t)sp.available }, { "parts", parts },
+                    { "writes", disk_writes::report(90) },
                     { "scanned_at", (int64_t)std::time(nullptr) } };
     return disk_cache_;
 }
@@ -3762,7 +3770,11 @@ void Fleet::add_routes() {
      * the history, kept across restarts in RADIANCE_HISTORY_DIR when it is set. Both
      * `GET /history/requests` and the `requests` tail of `GET /history?model=` enforce
      * `operator_ok` consistently. */
-    if (const char* d = std::getenv("RADIANCE_HISTORY_DIR"); d && *d) history_.set_dir(d);
+    if (const char* d = std::getenv("RADIANCE_HISTORY_DIR"); d && *d) {
+        history_.set_dir(d);
+        /* (local) The write ledger keeps its per-day totals beside the history. */
+        disk_writes::init((std::filesystem::path(d) / "disk-writes.json").string());
+    }
     /* (local) The body store's cap in MiB (default 2048; 0 keeps none). */
     if (const char* c = std::getenv("RADIANCE_HISTORY_BODIES_MIB"); c && *c)
         history_.set_body_cap((int64_t)std::strtoll(c, nullptr, 10) << 20);

@@ -1,6 +1,7 @@
 /* main.cpp -- the entry point: turns a YAML file into engine.h's startup sequence and a status
  * into an exit code. The file's format is fleet/config.h (docs/MULTIMODEL.md §4).
  */
+#include "util/disk_writes.h"
 #include "engine.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
@@ -251,6 +252,9 @@ int main(int argc, char** argv) {
         offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
     if (!offline) {
         const int rc = rad::fleet::run(fleet);
+        /* (local) The write ledger after every engine's last save (the prefix-cache files are
+         * written at shutdown, after the status calls that otherwise keep the ledger's file). */
+        if (!rad::disk_writes::flush()) RAD_WARN("disk writes: the ledger could not be saved");
         /* Brilliance: the stop journal's last record from the server's own code (util/stoplog.h);
          * its CLOSE at exit follows, then the runtime libraries unload. */
         rad::stoplog::note("process.main_return", "status %d", rc);

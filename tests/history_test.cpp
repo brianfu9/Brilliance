@@ -15,6 +15,7 @@
 #include "rad_test.h"
 
 #include "server/history.h"
+#include "util/disk_writes.h"
 
 #include <atomic>
 #include <chrono>
@@ -371,6 +372,55 @@ int lines_of(const std::string& path) {
     return n;
 }
 }  // namespace
+
+/* (local) The write ledger counts by source and by day, keeps its days in its file across a
+ * restart, and adds what was counted before the file was read to what the file holds. */
+TEST(the_write_ledger_counts_by_source_and_survives_a_restart) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const std::string file = dir + "/disk-writes.json";
+    disk_writes::reset_for_test();
+    disk_writes::init(file);
+    disk_writes::add("kvsnap:qwen27b", 1000);
+    disk_writes::add("kvsnap:qwen27b", 500);
+    disk_writes::add("history", 20);
+    disk_writes::add("history", 0);     /* nothing written: no entry */
+    disk_writes::add("", 99);           /* no source: not counted */
+    REQUIRE(disk_writes::flush());
+    json r = disk_writes::report();
+    CHECK_EQ(r["total"]["kvsnap:qwen27b"].get<int64_t>(), (int64_t)1500);
+    CHECK_EQ(r["total"]["history"].get<int64_t>(), (int64_t)20);
+    CHECK_EQ((int)r["total"].size(), 2);
+    CHECK_EQ((int)r["days"].size(), 1);
+    CHECK(r["since"].is_string());
+
+    disk_writes::reset_for_test();       /* a restart */
+    disk_writes::add("bodies", 7);       /* counted before the file is read */
+    disk_writes::init(file);
+    disk_writes::add("history", 5);
+    r = disk_writes::report();
+    CHECK_EQ(r["total"]["kvsnap:qwen27b"].get<int64_t>(), (int64_t)1500);
+    CHECK_EQ(r["total"]["history"].get<int64_t>(), (int64_t)25);
+    CHECK_EQ(r["total"]["bodies"].get<int64_t>(), (int64_t)7);
+    disk_writes::reset_for_test();
+}
+
+/* (local) Every request row the history appends to its file is counted as a "history" write, to
+ * the byte: the line and its newline. */
+TEST(each_request_row_written_counts_in_the_write_ledger) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    disk_writes::reset_for_test();
+    {
+        History h;
+        h.set_dir(dir);
+        for (int i = 0; i < 3; ++i)
+            h.request_done("qwen27b", json::parse(R"({"t1": )" + std::to_string(1000 + i) + R"(, "out": 7})"));
+    }
+    const int64_t on_disk = (int64_t)std::filesystem::file_size(dir + "/qwen27b.jsonl");
+    CHECK_EQ(disk_writes::report()["total"].value("history", (int64_t)-1), on_disk);
+    disk_writes::reset_for_test();
+}
 
 /* (local) With a directory, the requests outlive the process: a new History reads them back,
  * numbers on from the last, and answers all of them as columns. */

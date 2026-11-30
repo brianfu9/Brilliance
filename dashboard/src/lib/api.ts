@@ -62,6 +62,9 @@ export interface Fleet {
 export interface FleetDisk {
   volume: string; total_bytes: number; free_bytes: number; scanned_at?: number
   parts: { key: string; label: string; bytes: number; path?: string }[]
+  /** (local) The write ledger: bytes the fleet's own files wrote, by local day and source
+   * ("kvsnap:<model>", "history", "bodies"), the last 90 days; `total` covers every day kept. */
+  writes?: { since?: string | null; days: Record<string, Record<string, number>>; total: Record<string, number> }
 }
 
 // What the page reads of each route's object. Every field read is declared here (the compiler

@@ -822,6 +822,13 @@ these go after resident models' kept copies and before parked models' host copie
 
 `GET /admin/fleet` reports `warm_up: {queued, loading, drive_only_bytes}`.
 
+(local) It also reports `disk: {volume, total_bytes, free_bytes, parts, scanned_at}` for the drive
+that holds `RADIANCE_HISTORY_DIR` (else the first `prefix-cache-file`'s), or `null` when the server
+has neither. `parts` lists the fleet's own files on that drive, each `{key, label, bytes, path}`:
+`kvsnap:<model>` for every model's `prefix-cache-file`, `history` (the history directory without
+its `bodies`), `bodies`, and `media` (`RADIANCE_MEDIA_OUT`, when it is on the same drive). The
+sizes are rescanned at most once a minute. The dashboard's Overview draws them as the Disk panel.
+
 ---
 
 ## 9. Two models on one card

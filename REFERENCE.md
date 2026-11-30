@@ -672,9 +672,9 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:4678` |
 | `RADIANCE_H3_LANES` | MiniMax-H3: the lanes kept at once, at most the plugin's own (local) | the plugin's (2) | 1 or more | operator | `arch/minimaxh3/minimaxh3.cpp:211` |
 | `RADIANCE_H3_MAX_AREA` | MiniMax-H3: a smaller pixel limit for one frame (local) | the plugin's | pixels | operator | `arch/minimaxh3/minimaxh3.cpp:195` |
-| `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3475` |
+| `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3494` |
 | `RADIANCE_HISTORY_BODIES` | 0 stops keeping request and reply bodies beside the request log (local) | kept | 0 or unset | operator | `core/server/server.cpp:1125` |
-| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3477` |
+| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3574` |
 | `RADIANCE_DASHBOARD_PAGE` | built HTML file (`dist/index.html`) served in place of the compiled-in dashboard page, re-read on each load | unset (compiled-in page) | file path | operator | `core/server/dashboard.cpp:1010` |
 
 ### Calibration (for converting models)

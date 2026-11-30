@@ -35,6 +35,7 @@
 
 #include "util/json.h"
 
+#include <filesystem>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -3321,6 +3322,42 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
         CHECK_EQ(st, 400);                                   /* several models, none named */
         CHECK_EQ(s.stop(), 0);
     }
+}
+
+/* (local) /admin/fleet's `disk`: the drive that holds RADIANCE_HISTORY_DIR, its size and free
+ * space, and the fleet's own files on it -- the history directory without its bodies, and the
+ * bodies apart, each to the byte. */
+TEST(fleet_status_names_the_drive_and_what_the_history_takes_of_it) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir{ "e2e_disk" };
+    const std::string hist = dir.path + "/history";
+    std::filesystem::create_directories(hist + "/bodies");
+    std::ofstream(hist + "/m.jsonl", std::ios::binary) << std::string(3000, 'h');
+    std::ofstream(hist + "/bodies/seg-1.jsonl", std::ios::binary) << std::string(5000, 'b');
+    const std::string yaml =
+        "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+        "         debug-accept-reference-kernels: true}\n"
+        "scheduler: {warm-up: false}\n"
+        "models:\n  a: {model: " + world().qwen35 + "}\n";
+    Server s;
+    REQUIRE(s.start_yaml(yaml, { "RADIANCE_HISTORY_DIR=" + hist }));
+    Call c;
+    std::string out;
+    REQUIRE(c.send(s.port, "GET", "/admin/fleet", "") && c.read(&out) == 200);
+    const json f = json::parse(out, nullptr, false);
+    REQUIRE(f.is_object() && f.contains("disk") && f["disk"].is_object());
+    const json& d = f["disk"];
+    CHECK(d.value("total_bytes", (int64_t)0) > 0);
+    CHECK(d.value("free_bytes", (int64_t)-1) >= 0);
+    CHECK(d.value("free_bytes", (int64_t)0) <= d.value("total_bytes", (int64_t)0));
+    int64_t history = -1, bodies = -1;
+    for (const json& p : d.value("parts", json::array())) {
+        if (p.value("key", "") == "history") history = p.value("bytes", (int64_t)-1);
+        if (p.value("key", "") == "bodies") bodies = p.value("bytes", (int64_t)-1);
+    }
+    CHECK_EQ(bodies, (int64_t)5000);
+    CHECK_EQ(history, (int64_t)3000);   /* the bodies are their own part, not counted twice */
+    CHECK_EQ(s.stop(), 0);
 }
 
 /* Brilliance: the dashboard Sandbox's Start loads with ?hold=1, and the model then stays until an

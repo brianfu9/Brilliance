@@ -8,7 +8,7 @@ import { FleetActivity } from "@/components/activity/FleetActivity"
 import { QueuePanel } from "@/components/activity/QueuePanel"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import type { Fleet, FleetModel } from "@/lib/api"
+import type { Fleet, FleetDisk, FleetModel } from "@/lib/api"
 import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
 import { fleet as fleetScope, useFleetRequestLog, useScope, type Series } from "@/lib/store"
 import { hrefOf, overviewHref, useRange, useRoute } from "@/lib/ui"
@@ -75,6 +75,12 @@ export function Overview() {
   const somePower = f.cards.filter((c) => fin(c.power_w)).length
   const [cv, cu] = bytesParts(onCards)
   const [hv, hu] = bytesParts(hostBytes)
+  // (local) A fleet whose every model is `park: {ram: never}` never parks one, so its Parked tile
+  // would read 0 for good: that slot shows the free space of the drive with the fleet's files.
+  const canPark = f.models.some((m) => (m.park?.ram ?? "allowed") !== "never")
+  const disk = f.disk && f.disk.total_bytes > 0 ? f.disk : null
+  const [dv, du] = bytesParts(disk?.free_bytes ?? 0)
+  const snapBytes = disk ? disk.parts.filter((p) => p.key.startsWith("kvsnap:")).reduce((a, p) => a + p.bytes, 0) : 0
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
@@ -87,7 +93,12 @@ export function Overview() {
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
-        <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
+        {canPark || !disk ? (
+          <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
+        ) : (
+          <Kpi label="Disk free" value={dv} unit={du}
+            detail={`of ${fBytes(disk.total_bytes)} on ${disk.volume}` + (snapBytes > 0 ? ` · ${fBytes(snapBytes)} prefix cache` : "")} />
+        )}
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
         <Kpi label="Restores" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
         <Kpi label="Power draw" value={noPower ? "n/a" : power > 0 ? fNum(power) : "–"} unit={!noPower && power > 0 ? "W" : undefined}
@@ -146,6 +157,7 @@ export function Overview() {
 
       <div className="grid gap-3 xl:grid-cols-2">
         {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} />)}
+        {f.disk && f.disk.total_bytes > 0 && <DiskPanel disk={f.disk} hueOf={hueOf} />}
       </div>
 
       <Panel title="State over time" description="Each model's state across the time range">
@@ -201,6 +213,34 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
           <Gauge label="Temperature" value={fin(c.temp_c) ? Math.round(c.temp_c) + " °C" : "–"} data={data} k={`temp${card}`} />
         </div>
         <Chart data={data} version={version} lines={lines} range={range} fmt={fBytes} stack bytes height={170} max={c.vram_bytes} />
+      </div>
+    </Panel>
+  )
+}
+
+/** (local) The drive with the fleet's files: what its prefix caches, request history and media
+ * take, what else is on it, and what is free. Low free space is shown, since a prefix-cache
+ * save needs room for the file it rewrites. */
+function DiskPanel({ disk: d, hueOf }: { disk: FleetDisk; hueOf: Map<string, string> }) {
+  const other = ["var(--series-6)", "var(--series-7)", "var(--series-8)", "var(--series-5)"]
+  let k = 0
+  const parts: Part[] = d.parts.map((p) => {
+    const model = p.key.startsWith("kvsnap:") ? p.key.slice(7) : ""
+    const color = (model && hueOf.get(model)) || other[k++ % other.length]
+    return { key: p.key, label: p.label, value: p.bytes, color, text: fBytes(p.bytes) }
+  })
+  const used = Math.max(d.total_bytes - d.free_bytes, 0)
+  const rest = used - parts.reduce((a, p) => a + p.value, 0)
+  if (rest > 64 << 20) parts.push({ key: "~other", label: "Other files", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
+  const low = d.free_bytes < d.total_bytes * 0.1
+  const when = fin(d.scanned_at) ? `sizes as of ${fClock(d.scanned_at!)}` : ""
+  return (
+    <Panel title={<span className="flex items-baseline gap-2">Disk<span className="text-xs font-normal text-muted-foreground">{d.volume}</span></span>}
+      action={<span className={"num text-xs " + (low ? "text-warn" : "text-muted-foreground")}>{fBytes(d.free_bytes)} free of {fBytes(d.total_bytes)}</span>}>
+      <div className="flex flex-col gap-3">
+        <PartBar parts={parts} total={d.total_bytes} className="h-3" />
+        <PartLegend parts={parts} className="content-start" />
+        {when && <span className="text-xs text-muted-foreground">{when}</span>}
       </div>
     </Panel>
   )

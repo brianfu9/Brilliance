@@ -2,6 +2,7 @@
  * step loop and the server it runs under. Bring-up, the drafters and the buffer probe live in
  * their own files (engine_priv.h).
  */
+#include "util/disk_writes.h"
 #include "engine_priv.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
@@ -3363,6 +3364,8 @@ void Engine::save_prefix_cache() {
         /* (local) The write tally: this save's bytes onto the running total. */
         snap_written_total_.store((int64_t)snap_state_.written_total, std::memory_order_relaxed);
         snap_saves_.fetch_add(1, std::memory_order_relaxed);
+        /* (local) The fleet's write ledger, by model: survives a rewrite of the file. */
+        disk_writes::add("kvsnap:" + cfg_.served_model_name, res.bytes_written);
         if (snap_tally_since_.empty()) {
             const std::time_t tt = std::time(nullptr);
             std::tm tm{};

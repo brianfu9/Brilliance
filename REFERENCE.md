@@ -550,7 +550,7 @@ off when unset, empty, `0`, `off`, `false` or `no`, and on for anything else.
 | `BRILLIANCE_MODEL_PATH` | a model file or folder served in place of one model's `model:` (`serve.ps1 -Model`, `-Fetch`); the profile is not edited | unset | path | launcher | `core/fleet/config.cpp:465` |
 | `BRILLIANCE_MODEL_NAME` | which model `BRILLIANCE_MODEL_PATH` replaces when the profile has several (`serve.ps1 -ModelName`); set without `BRILLIANCE_MODEL_PATH` it is refused | unset (the profile's only model) | a name under `models:` | launcher | `core/fleet/config.cpp:466` |
 | `BRILLIANCE_MODEL_SPECULATION` | `off` sets every model's `num-speculative-tokens` to 0 and drops `spec-ngram` (`serve.ps1 -Cpu`) | unset | `off` | launcher | `core/fleet/config.cpp:460` |
-| `BRILLIANCE_DEVICE` | `host` serves on the CPU: every card is hidden from HIP and no GPU is touched (`serve.ps1 -Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/main.cpp:73` |
+| `BRILLIANCE_DEVICE` | `host` serves on the CPU: every card is hidden from HIP and no GPU is touched (`serve.ps1 -Cpu`). Anything else stops startup. | unset (the GPUs) | `host` | launcher | `core/main.cpp:74` |
 
 ### Models and downloads
 
@@ -607,7 +607,7 @@ For the host-memory collectives of tensor-parallel runs (SUPPORT known issue 1).
 | `BRILLIANCE_PUSH_PACE` | submits around the two-rank host push on steps under 1,024 tokens: N device launches after it each submitted on their own; a trailing `g` (`64g`) treats the gather push the same (a TP2 hang stopgap under test) | unset (off) | 1-4096, optional `g` | developer | `core/runtime/issue.cpp:326` |
 | `BRILLIANCE_PUSH_SHADOW` | with the stall diagnostics on: a shadow of every pushed word (`full`) or a 32-bit hash per word (`hash`) | off | `full` \| `hash` | developer | `libr4d/r4d_ar_entry.hip:95` |
 | `BRILLIANCE_AR_INJECT` | fault injection into the host collectives: `<op>:<mode>:<every>[:<rank>]` (op hc, ghc, exact, gather, wht6, hc6, ghc6; mode lose, dup, stuck, noflag, ctl-flag, pair, late, ctl-ack, ctl-rq). Logged as a W line. **Safety:** an S (stress) run only, never on a server people use; a `stuck` mode can stop the server. | unset (off) | the spec above; `0`/`off` off | developer | `libr4d/r4d_ar_entry.hip:3462` |
-| `BRILLIANCE_TEST_COLL_FAULT` | the fault poll's test stand-in: `N` or `N:late` raises a collective fault at step N. Host backend only; ignored with a warning on a card. | unset | `N` \| `N:late` | developer | `core/engine.cpp:1769` |
+| `BRILLIANCE_TEST_COLL_FAULT` | the fault poll's test stand-in: `N` or `N:late` raises a collective fault at step N. Host backend only; ignored with a warning on a card. | unset | `N` \| `N:late` | developer | `core/engine.cpp:1770` |
 | `BRILLIANCE_SLOG_LAUNCHES` | `1` logs every launch by name with a completion mark behind it (the stall diagnostics). It also changes submission (every launch submitted on its own), which suppresses the TP2 hang; slower. | off | not `0` | developer | `libr4d/r4d_ar_entry.hip:1251` |
 | `BRILLIANCE_SLOG_MARK` | with `BRILLIANCE_SLOG_LAUNCHES`: how a launch's completion is marked: `event`, `write` (a stream write of a serial into pinned memory), or `off` (names only) | event | `event`/`1` \| `write` \| anything else is off | developer | `win/device/hipnative.cpp:1431` |
 | `BRILLIANCE_STOP_LOG` | the stop journal: a file, or an existing folder (then `radiance-stop-<pid>.log` in it). Each stop step is written through to disk before the stop goes on, so after a hard lock the file shows the last finished step; nothing is written while the server serves. Check a journal with `win/tools/stop_log_check.py`. See SUPPORT.md, "Stopping a multi-card server". | unset (off) | a file or folder path | operator | `core/util/stoplog.cpp:237` |
@@ -648,7 +648,7 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `AMD_SERIALIZE_KERNEL` | the runtime serialises kernels; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:189` |
 | `AMD_SERIALIZE_COPY` | the runtime serialises copies; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:190` |
 | `AMD_DIRECT_DISPATCH` | the runtime's direct dispatch; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:190` |
-| `HIP_VISIBLE_DEVICES` | the cards HIP shows the process, by HIP index. **Safety:** choose cards with `serve.ps1 -Bus` (by PCI bus) instead; HIP's numbering changes across boots, and `serve.ps1 -Env` refuses this name. radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset: `serve.ps1` sets every discrete card | HIP indices, comma-separated; `-1` none | operator | `core/main.cpp:79` |
+| `HIP_VISIBLE_DEVICES` | the cards HIP shows the process, by HIP index. **Safety:** choose cards with `serve.ps1 -Bus` (by PCI bus) instead; HIP's numbering changes across boots, and `serve.ps1 -Env` refuses this name. radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset: `serve.ps1` sets every discrete card | HIP indices, comma-separated; `-1` none | operator | `core/main.cpp:80` |
 | `ROCR_VISIBLE_DEVICES` | ROCm's device mask on Linux; named in the diagnostics report only | unset | the runtime's | developer | `core/diag/diagnose.cpp:1044` |
 | `CUDA_VISIBLE_DEVICES` | the selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:46898` |
 
@@ -661,20 +661,20 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `RADIANCE_HOME` | the plugin home (kernels, architectures, quantizers) when `radiance-home:` is not set | the home beside the executable: `share\radiance` in a package, `radiance_home` in a build tree | folder | developer | `core/config.cpp:1677` |
 | `RADIANCE_KERNELS` | the kernel libraries to load when `kernels:` is not set, first wins | every library found | names separated by `,` or `:` | developer | `core/config.cpp:1690` |
 | `RADIANCE_LOG` | the starting log level; the YAML's `server.log` takes over once the file is read | info | `error` \| `warn` \| `info` \| `debug` \| `trace` | operator | `core/util/rad_util.cpp:27` |
-| `RADIANCE_LOG_STEPS` | one log line per step: its phase and each sequence's slot, query length and context | off | set (any value) | developer | `core/engine.cpp:1950` |
-| `RADIANCE_PROFILE_EVERY` | with `profile-ops`: profile one step in N | 32 | whole number above 0 | developer | `core/engine.cpp:2083` |
+| `RADIANCE_LOG_STEPS` | one log line per step: its phase and each sequence's slot, query length and context | off | set (any value) | developer | `core/engine.cpp:1951` |
+| `RADIANCE_PROFILE_EVERY` | with `profile-ops`: profile one step in N | 32 | whole number above 0 | developer | `core/engine.cpp:2084` |
 | `RADIANCE_REL_COMPACT_MIN` | Inkling 2's relative attention: the fewest workgroups of the compact long-verify form | the card's WGP count (32) | whole number above 0 | developer | `libr4d/r4d_attn_rel.hip:2157` |
 | `RADIANCE_REL_VARIANT` | Inkling 2's relative attention: force a split variant | 0 (the measured choice) | 0 to 3 | developer | `libr4d/r4d_attn_rel.hip:2174` |
 | `RADIANCE_TUNE` | pins kernel tuning axes without a rebuild: `op:key=value[,key=value][;op:...]`. An axis a kernel does not offer stops startup. | unset | the spec above | developer | `core/plugin/select.cpp:350` |
 | `RADIANCE_HOST_DEVICES` | fakes N devices on the host backend, to test tensor parallel without cards | 1 | 1 up to the fake-device limit | developer | `core/device/host.cpp:296` |
 | `RADIANCE_HOST_VRAM_MIB` | the host backend's fake per-device VRAM | half of RAM, split over the fake devices | MiB | developer | `core/device/host.cpp:320` |
 | `RADIANCE_PINNED_NUMA_NODE` | `memory.pinned-numa-node` for a tool that reads no YAML. **Windows:** no effect (Linux AQL backend only). | unset | node number | developer | `core/device/aql.cpp:4468` |
-| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:4678` |
+| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:4681` |
 | `RADIANCE_H3_LANES` | MiniMax-H3: the lanes kept at once, at most the plugin's own (local) | the plugin's (2) | 1 or more | operator | `arch/minimaxh3/minimaxh3.cpp:211` |
 | `RADIANCE_H3_MAX_AREA` | MiniMax-H3: a smaller pixel limit for one frame (local) | the plugin's | pixels | operator | `arch/minimaxh3/minimaxh3.cpp:195` |
-| `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3494` |
+| `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3500` |
 | `RADIANCE_HISTORY_BODIES` | 0 stops keeping request and reply bodies beside the request log (local) | kept | 0 or unset | operator | `core/server/server.cpp:1125` |
-| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3574` |
+| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3586` |
 | `RADIANCE_DASHBOARD_PAGE` | built HTML file (`dist/index.html`) served in place of the compiled-in dashboard page, re-read on each load | unset (compiled-in page) | file path | operator | `core/server/dashboard.cpp:1010` |
 
 ### Calibration (for converting models)
@@ -699,7 +699,7 @@ Each slows the engine or writes large files. Never on a server people use.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `RADIANCE_DEBUG_CKPT_HASH` | `1` hashes each rank's checkpoint snapshots, to compare builds; drains the streams | off | `1` | developer | `core/engine.cpp:2568` |
+| `RADIANCE_DEBUG_CKPT_HASH` | `1` hashes each rank's checkpoint snapshots, to compare builds; drains the streams | off | `1` | developer | `core/engine.cpp:2569` |
 | `RADIANCE_DEBUG_CONC_LOG` | writes the adaptive draft depth's online log to this file | unset | file | developer | `core/engine_draft.cpp:233` |
 | `RADIANCE_DEBUG_DRAFT` | counts why draft rounds were or were not scheduled | off | not `0` | developer | `core/sched/scheduler.cpp:5494` |
 | `RADIANCE_DEBUG_DRAFT` | counts why draft rounds were or were not scheduled | off | not `0` | developer | `core/sched/scheduler.cpp:5494` |
@@ -735,8 +735,8 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_KV_STAGE_TRACE` | one line per pass that staged KV from host memory | off | set | developer | `core/kvstream/stage.cpp:30` |
 | `RADIANCE_MLA_CONFLICT_STATS` | collects the MLA attention kernels' conflict statistics | off | not `0` | developer | `libr4d/r4d_mla.hip:1213` |
 | `RADIANCE_GDN_ANCHOR` | `1`: anchor state in the gated delta net's recurrent update, for the raw C entry vLLM calls; radiance itself declares the form as an op parameter, so it has no effect on radiance | off | `1` | developer | `libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1126` |
-| `RADIANCE_TEST_KV_ROLLBACK_REPORT` | a test: writes evidence of a KV rollback after a rejected draft to this file. Read only in a build with `RAD_ENABLE_KV_ROLLBACK_TEST_HOOK`, not a shipped one | unset | file | developer | `core/engine.cpp:199` |
-| `RAD_E2E_STOP_RANK_GATE` | a test: with the stop journal on, the last rank waits after its first step release until this file exists (15 s at most), so a stop can begin between a release and that rank's wake-up. Read only in a host build with tests (`RAD_ENABLE_RANK_STOP_TEST_HOOK`), never a shipped one | unset | file | developer | `core/engine.cpp:1531` |
+| `RADIANCE_TEST_KV_ROLLBACK_REPORT` | a test: writes evidence of a KV rollback after a rejected draft to this file. Read only in a build with `RAD_ENABLE_KV_ROLLBACK_TEST_HOOK`, not a shipped one | unset | file | developer | `core/engine.cpp:200` |
+| `RAD_E2E_STOP_RANK_GATE` | a test: with the stop journal on, the last rank waits after its first step release until this file exists (15 s at most), so a stop can begin between a release and that rank's wake-up. Read only in a host build with tests (`RAD_ENABLE_RANK_STOP_TEST_HOOK`), never a shipped one | unset | file | developer | `core/engine.cpp:1532` |
 | `RADIANCE_AQL_STAMP` | times every dispatch of one pass in N on card 0. No effect in the Windows build: the AQL backend that reads it is Linux's. | 0 (off) | whole number | developer | `core/device/aql.cpp:2493` |
 | `RADIANCE_AQL_STAMP_OUT` | where `RADIANCE_AQL_STAMP` writes. No effect in the Windows build: the AQL backend that reads it is Linux's. | `/tmp/radiance-stamps-<pid>.csv` | file | developer | `core/device/aql.cpp:2495` |
 | `RADIANCE_AQL_CHAIN_FENCE` | `1` keeps the fence on chained dispatches. No effect in the Windows build: the AQL backend that reads it is Linux's. | off | `1` | developer | `core/device/aql.cpp:1300` |
@@ -746,7 +746,7 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_HEAT_MIN_GAIN` | expert heat: the smallest expected gain a promotion must show | built in | number >= 0 | developer | `core/engine_bringup.cpp:5039` |
 | `RADIANCE_HEAT_CREDIT_CAP` | expert heat: the cap on an expert's accumulated credit | built in | number >= 0 | developer | `core/engine_bringup.cpp:5040` |
 | `RADIANCE_HEAT_MOVES` | expert heat: promotions a step may start | built in | whole number | developer | `core/engine_bringup.cpp:5042` |
-| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:3758` |
+| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:3761` |
 | `RADIANCE_XS_PACE` | expert streaming: promotion copies started a routed layer; -1 spreads them over the pass | 0 with a drafter, -1 without | whole number | developer | `core/engine_bringup.cpp:4998` |
 | `RADIANCE_XS_EARLY_PUBLISH` | expert streaming: `0` publishes landed promotions behind the pass instead of before it | on | 0 \| 1 | developer | `core/engine_bringup.cpp:6673` |
 | `RADIANCE_HY4_JUNCTION` | Hy4-flash: the iHC junction in one launch (rmsnorm_ihc_junction). **Off by default on Windows** (the unfused chain); `1` turns the plain row on there; `hy4-4card-dfly` and `hy4-4card-dfly-u4` set it, with the pipelined prefill. The fused all-reduce twin is not built on Windows | Windows: off (on in the Hy4 four-card profiles); Linux: on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:666` |
@@ -891,10 +891,10 @@ radiance takes its settings from a YAML file. Any other flag is refused, and the
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `--config` | the YAML file naming every model the process serves | required | path | user | `core/main.cpp:52` |
-| `--check` | read and validate the file, print what it configures, serve nothing | off | flag | user | `core/main.cpp:50` |
-| `--help`, `-h` | print the YAML key reference and exit |  | flag | user | `core/main.cpp:46` |
-| `--plan-only` | accepted only to explain itself: with `--config`, radiance exits 2 and says to set `plan-only: true` in a copy of the model's YAML instead (see PREVIEW.md, DeepSeek two-card) | off | flag | user | `core/main.cpp:51` |
+| `--config` | the YAML file naming every model the process serves | required | path | user | `core/main.cpp:53` |
+| `--check` | read and validate the file, print what it configures, serve nothing | off | flag | user | `core/main.cpp:51` |
+| `--help`, `-h` | print the YAML key reference and exit |  | flag | user | `core/main.cpp:47` |
+| `--plan-only` | accepted only to explain itself: with `--config`, radiance exits 2 and says to set `plan-only: true` in a copy of the model's YAML instead (see PREVIEW.md, DeepSeek two-card) | off | flag | user | `core/main.cpp:52` |
 | `--service` | run as the Windows service of this name (written by `serve.ps1 -Install`) |  | service name, no `/` or `\` | operator | `win/os/service_win32.cpp:47` |
 | `--log` | with `--service`: the log file | beside the YAML | path | operator | `win/os/service_win32.cpp:79` |
 | `--env-from-file` | with `--service`: set variable VAR to the one line in FILE before the YAML is read (a key kept out of the registry). Repeatable. | none | `VAR=FILE` | operator | `win/os/service_win32.cpp:81` |

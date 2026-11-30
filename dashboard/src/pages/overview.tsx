@@ -79,8 +79,8 @@ export function Overview() {
   // would read 0 for good: that slot shows the free space of the drive with the fleet's files.
   const canPark = f.models.some((m) => (m.park?.ram ?? "allowed") !== "never")
   const disk = f.disk && f.disk.total_bytes > 0 ? f.disk : null
-  const [dv, du] = bytesParts(disk?.free_bytes ?? 0)
-  const snapBytes = disk ? disk.parts.filter((p) => p.key.startsWith("kvsnap:")).reduce((a, p) => a + p.bytes, 0) : 0
+  const wr = writeStats(disk)
+  const [wv, wu] = bytesParts(wr.today)
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
@@ -96,8 +96,8 @@ export function Overview() {
         {canPark || !disk ? (
           <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         ) : (
-          <Kpi label="Disk free" value={dv} unit={du}
-            detail={`of ${fBytes(disk.total_bytes)} on ${disk.volume}` + (snapBytes > 0 ? ` · ${fBytes(snapBytes)} prefix cache` : "")} />
+          <Kpi label="Disk writes today" value={wv} unit={wu}
+            detail={wr.days > 1 ? `${fBytes(wr.avg)}/day over ${wr.days} days · ${fBytes(wr.all)} since ${wr.since}` : `${fBytes(disk.free_bytes)} free on ${disk.volume}`} />
         )}
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
         <Kpi label="Restores" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
@@ -218,29 +218,70 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
   )
 }
 
-/** (local) The drive with the fleet's files: what its prefix caches, request history and media
- * take, what else is on it, and what is free. Low free space is shown, since a prefix-cache
- * save needs room for the file it rewrites. */
+/** (local) A local date as the ledger writes it (YYYY-MM-DD). */
+function dayKey(t: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0")
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`
+}
+const sumOf = (o: Record<string, number> | undefined) => Object.values(o ?? {}).reduce((a, b) => a + b, 0)
+
+/** (local) Today's writes, the mean of the last 7 days that have any (today included), and the total. */
+function writeStats(d: FleetDisk | null) {
+  const w = d?.writes
+  const today = sumOf(w?.days[dayKey(new Date())])
+  const keys = Object.keys(w?.days ?? {}).sort().slice(-7)
+  const avg = keys.length ? keys.reduce((a, k) => a + sumOf(w!.days[k]), 0) / keys.length : 0
+  return { today, avg, days: keys.length, all: sumOf(w?.total), since: w?.since ?? "" }
+}
+
+const SOURCE_LABEL: Record<string, string> = { history: "Request history", bodies: "Request bodies" }
+
+/** (local) The drive wear the fleet's own files cause: what each source wrote, a column a day for
+ * the last 30 days, with each source's total since the ledger began. The drive's free space is a
+ * footnote, as is what the fleet's files hold on it now. */
 function DiskPanel({ disk: d, hueOf }: { disk: FleetDisk; hueOf: Map<string, string> }) {
+  const w = d.writes
   const other = ["var(--series-6)", "var(--series-7)", "var(--series-8)", "var(--series-5)"]
+  const sources = Object.keys(w?.total ?? {}).sort((a, b) => (w!.total[b] ?? 0) - (w!.total[a] ?? 0))
   let k = 0
-  const parts: Part[] = d.parts.map((p) => {
-    const model = p.key.startsWith("kvsnap:") ? p.key.slice(7) : ""
-    const color = (model && hueOf.get(model)) || other[k++ % other.length]
-    return { key: p.key, label: p.label, value: p.bytes, color, text: fBytes(p.bytes) }
-  })
-  const used = Math.max(d.total_bytes - d.free_bytes, 0)
-  const rest = used - parts.reduce((a, p) => a + p.value, 0)
-  if (rest > 64 << 20) parts.push({ key: "~other", label: "Other files", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
-  const low = d.free_bytes < d.total_bytes * 0.1
-  const when = fin(d.scanned_at) ? `sizes as of ${fClock(d.scanned_at!)}` : ""
+  const colorOf = new Map(sources.map((s) => {
+    const model = s.startsWith("kvsnap:") ? s.slice(7) : ""
+    return [s, (model && hueOf.get(model)) || other[k++ % other.length]] as const
+  }))
+  const labelOf = (s: string) => s.startsWith("kvsnap:") ? `${s.slice(7)} prefix cache` : SOURCE_LABEL[s] ?? s
+  const days: string[] = []
+  for (let i = 29; i >= 0; i--) {
+    const t = new Date()
+    t.setDate(t.getDate() - i)
+    days.push(dayKey(t))
+  }
+  const peak = Math.max(1, ...days.map((k) => sumOf(w?.days[k])))
+  const legend: Part[] = sources.map((s) => ({ key: s, label: labelOf(s), value: w!.total[s], color: colorOf.get(s)!, text: fBytes(w!.total[s]) }))
+  const stats = writeStats(d)
+  const held = d.parts.reduce((a, p) => a + p.bytes, 0)
   return (
-    <Panel title={<span className="flex items-baseline gap-2">Disk<span className="text-xs font-normal text-muted-foreground">{d.volume}</span></span>}
-      action={<span className={"num text-xs " + (low ? "text-warn" : "text-muted-foreground")}>{fBytes(d.free_bytes)} free of {fBytes(d.total_bytes)}</span>}>
+    <Panel title={<span className="flex items-baseline gap-2">Disk writes<span className="text-xs font-normal text-muted-foreground">{d.volume} · last 30 days</span></span>}
+      action={<span className="num text-xs text-muted-foreground">{stats.all > 0 ? `${fBytes(stats.all)} since ${stats.since}` : "nothing written yet"}</span>}>
       <div className="flex flex-col gap-3">
-        <PartBar parts={parts} total={d.total_bytes} className="h-3" />
-        <PartLegend parts={parts} className="content-start" />
-        {when && <span className="text-xs text-muted-foreground">{when}</span>}
+        <div className="flex h-32 items-end gap-px" role="img" aria-label="Bytes written each day, by source">
+          {days.map((day) => {
+            const srcs = w?.days[day] ?? {}
+            const total = sumOf(srcs)
+            return (
+              <div key={day} className="flex h-full min-w-0 flex-1 flex-col-reverse" title={`${day}: ${fBytes(total)}` + sources.filter((s) => srcs[s]).map((s) => `\n${labelOf(s)} ${fBytes(srcs[s])}`).join("")}>
+                {sources.filter((s) => srcs[s] > 0).map((s) => (
+                  <div key={s} style={{ height: `${(srcs[s] / peak) * 100}%`, background: colorOf.get(s) }} />
+                ))}
+                {total === 0 && <div className="h-px bg-border" />}
+              </div>
+            )
+          })}
+        </div>
+        <div className="flex justify-between text-xs text-muted-foreground"><span>{days[0]}</span><span>peak {fBytes(peak)}/day</span><span>today</span></div>
+        {legend.length > 0 && <PartLegend parts={legend} className="content-start" />}
+        <span className="text-xs text-muted-foreground">
+          {`Bytes the server handed to the drive; the drive itself writes somewhat more. ${fBytes(d.free_bytes)} free of ${fBytes(d.total_bytes)}; the fleet's files hold ${fBytes(held)}.`}
+        </span>
       </div>
     </Panel>
   )

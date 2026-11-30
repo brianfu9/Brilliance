@@ -827,7 +827,14 @@ that holds `RADIANCE_HISTORY_DIR` (else the first `prefix-cache-file`'s), or `nu
 has neither. `parts` lists the fleet's own files on that drive, each `{key, label, bytes, path}`:
 `kvsnap:<model>` for every model's `prefix-cache-file`, `history` (the history directory without
 its `bodies`), `bodies`, and `media` (`RADIANCE_MEDIA_OUT`, when it is on the same drive). The
-sizes are rescanned at most once a minute. The dashboard's Overview draws them as the Disk panel.
+sizes are rescanned at most once a minute. `disk.writes` is the write ledger
+(`core/util/disk_writes.h`): the bytes the fleet's own files wrote, by local day and source
+(`kvsnap:<model>` per prefix-cache save, `history` for request rows and trims, `bodies`), the last
+90 days with `total` over every day kept. It is current at every call, and it is kept in
+`<RADIANCE_HISTORY_DIR>/disk-writes.json` (saved with the scan, and at exit after the models' last
+saves), so it survives restarts and prefix-cache file rewrites. It counts the bytes the server hands
+to the operating system; the drive writes somewhat more. The dashboard's Overview draws it as the
+Disk writes panel and, when no model can park, as the Disk writes tile in the Parked tile's place.
 
 ---
 

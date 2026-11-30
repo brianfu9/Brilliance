@@ -17,6 +17,7 @@
 #endif
 
 #include "rad_internal.h"
+#include "util/disk_writes.h"
 
 namespace rad {
 namespace server {
@@ -801,8 +802,13 @@ void History::trim_locked(const std::string& model, Log& g) {
         });
     }
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    for (const std::string& l : keep) out << l << '\n';
+    int64_t wrote = 0;
+    for (const std::string& l : keep) {
+        out << l << '\n';
+        wrote += (int64_t)l.size() + 1;
+    }
     out.close();
+    if (out) disk_writes::add("history", wrote);   /* (local) the write ledger */
 #if defined(_WIN32)
     const int renamed = out ? rad::os::rename_replace(tmp, path) : -1;
 #else
@@ -883,6 +889,7 @@ void History::request_done(const std::string& model, json rec) {
         std::ofstream out(path, std::ios::binary | std::ios::app);
         out << line << '\n';
         out.flush();
+        if (out) disk_writes::add("history", (int64_t)line.size() + 1);   /* (local) */
         if (!out) {
             dir_failed_ = true;
             RAD_WARN("history: cannot write %s; finished requests are kept in memory only from now on",
@@ -952,6 +959,7 @@ std::string History::body_write_locked(const json& body) {
     out << line << '\n';
     out.flush();
     if (!out) return std::string();
+    disk_writes::add("bodies", (int64_t)line.size() + 1);   /* (local) the write ledger */
     body_seg_bytes_ += (int64_t)line.size() + 1;
     body_segs_[body_seg_] = body_seg_bytes_;
     /* The cap: drop whole segments, oldest first, never the one being written. A segment a reader

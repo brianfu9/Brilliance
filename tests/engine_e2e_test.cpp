@@ -3341,6 +3341,11 @@ TEST(fleet_status_names_the_drive_and_what_the_history_takes_of_it) {
         "models:\n  a: {model: " + world().qwen35 + "}\n";
     Server s;
     REQUIRE(s.start_yaml(yaml, { "RADIANCE_HISTORY_DIR=" + hist }));
+    int st = 0;
+    json req = completion({ 1, 2, 3, 4, 5 }, 6);
+    req["model"] = "a";
+    post(s.port, "/completion", req, &st);
+    CHECK_EQ(st, 200);
     Call c;
     std::string out;
     REQUIRE(c.send(s.port, "GET", "/admin/fleet", "") && c.read(&out) == 200);
@@ -3356,8 +3361,24 @@ TEST(fleet_status_names_the_drive_and_what_the_history_takes_of_it) {
         if (p.value("key", "") == "bodies") bodies = p.value("bytes", (int64_t)-1);
     }
     CHECK_EQ(bodies, (int64_t)5000);
-    CHECK_EQ(history, (int64_t)3000);   /* the bodies are their own part, not counted twice */
+    CHECK(history >= 3000);   /* the test's file, and the row of the request it sent */
+    CHECK(history < 3000 + 5000);   /* the bodies are their own part, not counted twice */
+    /* The write ledger: the request's row is a history write today. */
+    const json w = d.value("writes", json());
+    REQUIRE(w.is_object());
+    CHECK(w["total"].value("history", (int64_t)0) > 0);
     CHECK_EQ(s.stop(), 0);
+    /* After the stop the ledger's file holds the day's writes. (The prefix-cache file's writes
+     * are not tried here: the host backend's card is unified memory, so it has no host tier and
+     * the engine ignores --prefix-cache-file.) */
+    std::ifstream in(hist + "/disk-writes.json", std::ios::binary);
+    REQUIRE((bool)in);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const json lj = json::parse(text, nullptr, false);
+    REQUIRE(lj.is_object() && lj.contains("days"));
+    int64_t rows = 0;
+    for (const auto& [day, srcs] : lj["days"].items()) rows += srcs.value("history", (int64_t)0);
+    CHECK(rows > 0);
 }
 
 /* Brilliance: the dashboard Sandbox's Start loads with ?hold=1, and the model then stays until an

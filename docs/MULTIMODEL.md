@@ -102,6 +102,8 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 
 **(local) Admin refusal (`?force=1`):** Routes that send a model away (`/admin/models/:name/{unload,park,off}`, `/admin/pause`, `/unload`, `/api/models/unload[/:name]`) return `409` without changing state if a target has a background job or is a busy `preempts` model. Add `?force=1` to override.
 
+**(local) Disk usage (`/admin/fleet`):** `GET /admin/fleet` also reports `disk: {volume, total_bytes, free_bytes, parts, scanned_at}` for the drive that holds `RADIANCE_HISTORY_DIR` (else the first `prefix-cache-file`'s), or `null` when the server has neither. `parts` lists the fleet's own files on that drive, each `{key, label, bytes, path}`: `kvsnap:<model>` for every model's `prefix-cache-file`, `history` (the history directory without its `bodies`), `bodies`, and `media` (`RADIANCE_MEDIA_OUT`, when it is on the same drive). The sizes are rescanned at most once a minute. The dashboard's Overview draws them as the Disk panel.
+
 ---
 
 ## Current Limitations

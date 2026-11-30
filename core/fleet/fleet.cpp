@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <chrono>
@@ -559,6 +560,10 @@ private:
     std::string off_file() const;
     void   load_off();
     void   save_off();
+    /* (local) The volume that holds the fleet's files (the history directory's, else the first
+     * prefix-cache file's): its size and free space, and what the fleet's own files take of it.
+     * Rescanned at most once a minute: the dashboard polls status every few seconds. */
+    json   disk_status();
     /* (local) Scheduler thread: turn one model off (unpin, unload, refuse) or on. "" or why not. */
     std::string switch_off(Model& m, bool force = false);
     /* (local) Why an admin route may not send `m` away: a background job runs, or it `preempts` and has
@@ -769,6 +774,9 @@ private:
     std::atomic<uint64_t> seq_{0};
 
     mutable std::mutex mu_;
+    std::mutex         disk_mu_;           /* (local) disk_status's cache */
+    json               disk_cache_;
+    std::chrono::steady_clock::time_point disk_at_{};
     std::condition_variable cv_;
     std::recursive_mutex room_mu_;
     std::mutex          flex_mu_;
@@ -3605,6 +3613,7 @@ json Fleet::status() {
     json host = { { "budget_bytes", host_budget_ }, { "copies_bytes", dev_page_host_bytes() },
                   { "held_bytes", host_held() - host_reserve_.load() } };
     if (!v.disk_tier.empty()) host["disk_tier"] = v.disk_tier;
+    json disk = disk_status();
     json warm = json::object();
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -3621,7 +3630,95 @@ json Fleet::status() {
         if (paused_) pause = { { "until", pause_until_ ? json(pause_until_) : json(nullptr) } };
     }
     return json{ { "version", RAD_VERSION }, { "uptime_s", secs_since(started_) }, { "paused", pause }, { "models", models },
-                { "cards", cards }, { "groups", groups }, { "host", host }, { "warm_up", warm } };
+                { "cards", cards }, { "groups", groups }, { "host", host }, { "warm_up", warm }, { "disk", disk } };
+}
+
+namespace {
+/* (local) Bytes in the regular files under `dir`, skipping the subdirectory named `skip` (a name
+ * directly under `dir`), and false when `dir` cannot be read. Unreadable entries count as 0. */
+bool dir_bytes(const std::filesystem::path& dir, const std::string& skip, int64_t* out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    *out = 0;
+    if (!fs::is_directory(dir, ec)) return false;
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec) return false;
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        if (!skip.empty() && it.depth() == 0 && it->path().filename() == skip && it->is_directory(ec)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(ec)) {
+            const uintmax_t n = it->file_size(ec);
+            if (!ec) *out += (int64_t)n;
+        }
+    }
+    return true;
+}
+
+/* (local) The volume a path is on, by its root name ("C:") where it has one, else its root
+ * directory; equal for two paths on one drive. Different volumes under one root (a mount
+ * point) compare equal here, which only means a part is drawn on the wrong bar. */
+std::string volume_of(const std::filesystem::path& p) {
+    std::error_code ec;
+    const std::filesystem::path a = std::filesystem::absolute(p, ec);
+    const std::filesystem::path& q = ec ? p : a;
+    std::string r = q.root_name().string();
+    for (char& c : r) c = (char)std::toupper((unsigned char)c);
+    return r.empty() ? q.root_directory().string() : r;
+}
+}  // namespace
+
+json Fleet::disk_status() {
+    namespace fs = std::filesystem;
+    std::lock_guard<std::mutex> dk(disk_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    if (!disk_cache_.is_null() && now - disk_at_ < std::chrono::seconds(60)) return disk_cache_;
+    disk_at_ = now;
+
+    std::vector<std::pair<std::string, std::string>> snaps;   /* model, prefix-cache file */
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& m : models_)
+            if (!m->entry.cfg.prefix_cache_file.empty())
+                snaps.emplace_back(m->entry.name, m->entry.cfg.prefix_cache_file);
+    }
+    const char* hd = std::getenv("RADIANCE_HISTORY_DIR");
+    const char* md = std::getenv("RADIANCE_MEDIA_OUT");
+    const fs::path hist = hd && *hd ? fs::path(hd) : fs::path();
+    fs::path base = !hist.empty() ? hist : !snaps.empty() ? fs::path(snaps[0].second).parent_path() : fs::path();
+    if (base.empty()) {
+        disk_cache_ = nullptr;
+        return disk_cache_;
+    }
+    std::error_code ec;
+    const fs::space_info sp = fs::space(base, ec);
+    if (ec) {
+        disk_cache_ = nullptr;
+        return disk_cache_;
+    }
+    const std::string vol = volume_of(base);
+    json parts = json::array();
+    for (const auto& [name, file] : snaps) {
+        if (volume_of(file) != vol) continue;
+        const uintmax_t n = fs::file_size(file, ec);
+        parts.push_back({ { "key", "kvsnap:" + name }, { "label", name + " prefix cache" },
+                          { "bytes", ec ? (int64_t)0 : (int64_t)n }, { "path", file } });
+    }
+    int64_t n = 0;
+    if (!hist.empty()) {
+        if (dir_bytes(hist, "bodies", &n))
+            parts.push_back({ { "key", "history" }, { "label", "Request history" }, { "bytes", n }, { "path", hist.string() } });
+        if (dir_bytes(hist / "bodies", "", &n))
+            parts.push_back({ { "key", "bodies" }, { "label", "Request bodies" }, { "bytes", n }, { "path", (hist / "bodies").string() } });
+    }
+    if (md && *md && volume_of(md) == vol && dir_bytes(md, "", &n))
+        parts.push_back({ { "key", "media" }, { "label", "Media output" }, { "bytes", n }, { "path", std::string(md) } });
+    disk_cache_ = { { "volume", vol }, { "total_bytes", (int64_t)sp.capacity },
+                    { "free_bytes", (int64_t)sp.available }, { "parts", parts },
+                    { "scanned_at", (int64_t)std::time(nullptr) } };
+    return disk_cache_;
 }
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {

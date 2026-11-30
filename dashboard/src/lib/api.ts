@@ -55,6 +55,13 @@ export interface Fleet {
   groups: { name: string; kind: string; members: string[] }[]
   host: { budget_bytes?: number; copies_bytes?: number; held_bytes?: number; disk_tier?: string }
   warm_up: { queued?: number; loading?: string | null; drive_only_bytes?: number }
+  /** (local) The drive that holds the fleet's files, rescanned at most once a minute; null when
+   * the server knows no directory of its own. Parts are the fleet's files on that drive. */
+  disk?: FleetDisk | null
+}
+export interface FleetDisk {
+  volume: string; total_bytes: number; free_bytes: number; scanned_at?: number
+  parts: { key: string; label: string; bytes: number; path?: string }[]
 }
 
 // What the page reads of each route's object. Every field read is declared here (the compiler

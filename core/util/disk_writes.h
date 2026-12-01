@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "util/json.h"
 
@@ -28,8 +29,26 @@ void init(const std::string& path);
 /* Write the ledger to its file if it changed since the last flush. False when the write failed. */
 bool flush();
 
-/* {"since": first day, "days": {"YYYY-MM-DD": {source: bytes}}, "total": {source: bytes}},
- * the days newest last, at most `max_days` of them (the totals cover every day kept). */
+/* (local) Prefill the prefix-cache file saved: `tokens` of `model` that a request took from
+ * entries the file restored, each entry counted once per load (TierJob::from_file). `pos2` is the
+ * sum of (2p + 1) over those tokens' positions p, so a prefill cost T(n) = a*n + b*n^2 gives the
+ * time they would have taken as a*tokens + b*pos2. Kept by day in the same file. */
+void add_reuse(const std::string& model, int64_t tokens, int64_t pos2);
+
+/* (local) One finished request's prefill, for the cost curve of `model`: `computed` tokens after
+ * `cached` reused ones took `ms`. */
+struct PrefillSample { double computed = 0, cached = 0, ms = 0; };
+
+/* (local) Fit T(n) = a*n + b*n^2 (ms) to `samples` (each costs T(cached + computed) - T(cached))
+ * and keep it for `model` when at least 30 samples of 512 or more computed tokens fit. A model with
+ * no good fit keeps its last one, which the file keeps across restarts. */
+void fit_prefill_cost(const std::string& model, const std::vector<PrefillSample>& samples);
+
+/* {"since": first day, "days": {"YYYY-MM-DD": {source: bytes}}, "total": {source: bytes},
+ *  "reuse": {"days": {day: {model: {"tokens", "saved_s"}}}, "total": {model: {...}}},
+ *  "cost": {model: {"a_ms", "b_ms", "samples", "fitted"}}},
+ * the days newest last, at most `max_days` of them (the totals cover every day kept). "saved_s" is
+ * absent for a model with no cost curve yet. */
 Json report(int max_days = 90);
 
 /* Tests: forget everything, and stop keeping a file. */

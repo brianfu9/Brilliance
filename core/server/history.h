@@ -22,6 +22,9 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <vector>
+
+#include "util/disk_writes.h"
 #include <map>
 #include <mutex>
 #include <set>
@@ -64,6 +67,9 @@ public:
      * {"keys": [...], "rows": [[...]], "total": N, "has_more": false, "min_n": M}.
      * From the file when there is one, else the memory's newest kRequests. */
     std::string requests_body(const std::string& model) const;
+    /* (local) The prefill of each finished request of `model` kept in memory (the newest
+     * kRequests): computed and cached tokens and the prefill ms, for disk_writes::fit_prefill_cost. */
+    std::vector<disk_writes::PrefillSample> prefill_samples(const std::string& model) const;
     /* Paged, lock-free read of finished requests across one or all models. */
     std::string requests_page(const RequestsQuery& q) const;
     /* The keys of a request record, in the order requests_body writes them. */

@@ -126,6 +126,7 @@ void IdleTiers::free_host(Rec& r) {
     give_slot(r.host_slot);
     r.host_slot = -1;
     r.snap_synced = false;   /* (local) the slot no longer holds the snapshot's bytes */
+    r.from_file = false;     /* (local) */
 }
 
 void IdleTiers::queue_clean(const BlockHash& key, Rec& r) {
@@ -491,6 +492,8 @@ bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
     out->key = key;
     out->host_slot = r.host_slot;
     out->bytes = cfg_.entry_bytes;
+    out->from_file = r.from_file;   /* (local) */
+    out->depth = r.depth;           /* (local) */
     ++stats_.host_hits;
     unlist(r);
     r.pending = true;
@@ -537,6 +540,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
                     r.snap_synced = false;   /* (local) fresh bytes in a new slot */
+                    r.from_file = false;     /* (local) */
                     ++stats_.to_host;
                 } else {
                     give_slot(job.host_slot);
@@ -556,6 +560,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 r.blocks = job.blocks;
                 /* The host copy is kept, so the entry is clean on landing. */
                 if (r.host_slot != job.host_slot) r.snap_synced = false;   /* (local) */
+                r.from_file = false;   /* (local) counted once: this promotion used it */
                 r.host_slot = job.host_slot;
                 /* A request is about to hit it. */
                 if (now_ns) r.used_ns = now_ns;
@@ -872,6 +877,7 @@ int IdleTiers::import_host_rec(const BlockHash& key, int32_t host_slot, int64_t 
     r.queued    = false;
     r.clean_q   = false;
     r.snap_synced = true;    /* (local) restored from the snapshot: the slot holds the file's bytes */
+    r.from_file = true;      /* (local) counted by the first promotion (TierJob::from_file) */
     relist(key, r);
     return RAD_OK;
 }

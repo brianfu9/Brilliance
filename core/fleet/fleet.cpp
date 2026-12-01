@@ -3721,6 +3721,9 @@ json Fleet::disk_status() {
     }
     if (md && *md && volume_of(md) == vol && dir_bytes(md, "", &n))
         parts.push_back({ { "key", "media" }, { "label", "Media output" }, { "bytes", n }, { "path", std::string(md) } });
+    /* (local) The prefill cost curve of each model with a file, so the ledger can turn the tokens
+     * the file gave back into time. */
+    for (const auto& snap : snaps) disk_writes::fit_prefill_cost(snap.first, history_.prefill_samples(snap.first));
     (void)disk_writes::flush();
     disk_cache_ = { { "volume", vol }, { "total_bytes", (int64_t)sp.capacity },
                     { "free_bytes", (int64_t)sp.available }, { "parts", parts },

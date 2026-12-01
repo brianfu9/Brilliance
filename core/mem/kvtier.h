@@ -89,6 +89,14 @@ struct TierJob {
      * the chain where the reservation ran out; entries past the cut were never started and stay
      * on the host tier. Only a started promotion drops its entry on failure. */
     bool      started = false;
+
+    /* (local) A promotion of a record the snapshot file restored that no request has used since:
+     * plan_promote copies Rec::from_file and the record's chain depth here, and the engine counts
+     * the entry's tokens as prefill the file saved (disk_writes::add_reuse) once the promotion
+     * lands. A successful ToDevice report clears the record's mark, so each restored entry counts
+     * at most once per load. */
+    bool      from_file = false;
+    int64_t   depth = 0;
 };
 
 /* ------------------------------------------------------------------ the policy */
@@ -373,6 +381,9 @@ private:
          * this key (KvSnapState). Set by import_host_rec and mark_snap_synced; cleared whenever
          * host_slot is freed or assigned a new slot. */
         bool     snap_synced = false;
+        /* (local) Restored from the snapshot file by import_host_rec, and no request has used it
+         * since. Cleared by the first successful promotion and whenever the host slot changes. */
+        bool     from_file = false;
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
         uint64_t reborn_ns = 0;

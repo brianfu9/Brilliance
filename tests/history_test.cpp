@@ -378,6 +378,55 @@ TEST(the_write_ledger_counts_by_source_and_survives_a_restart) {
 
 /* (local) Every request row the history appends to its file is counted as a "history" write, to
  * the byte: the line and its newline. */
+TEST(the_ledger_turns_file_reuse_into_saved_prefill_time_with_the_fitted_curve) {
+    /* (local) Requests whose prefill follows T(n) = 0.5 n + 1e-6 n^2 ms: the fit recovers the
+     * curve, and the tokens the file gave back become a*tokens + b*pos2 milliseconds. */
+    namespace dw = rad::disk_writes;
+    dw::reset_for_test();
+    dw::add_reuse("m", 16, 0);
+    {
+        const json r = dw::report(90);
+        const std::string day = r["reuse"]["days"].begin().key();
+        CHECK_EQ(r["reuse"]["days"][day]["m"]["tokens"].get<int64_t>(), 16);
+        CHECK(!r["reuse"]["days"][day]["m"].contains("saved_s"));   /* no curve yet */
+    }
+    std::vector<dw::PrefillSample> s;
+    auto T = [](double n) { return 0.5 * n + 1e-6 * n * n; };
+    for (int i = 0; i < 40; ++i) {
+        const double cached = 1000.0 * (i % 7) * 10, computed = 600.0 + 400.0 * i;
+        s.push_back({ computed, cached, T(cached + computed) - T(cached) });
+    }
+    s.push_back({ 2000, 0, 1e7 });     /* one request that waited behind others: trimmed */
+    s.push_back({ 100, 0, 50 });       /* too short to fit on */
+    dw::fit_prefill_cost("m", s);
+    const json r = dw::report(90);
+    REQUIRE(r["cost"].contains("m"));
+    CHECK(std::fabs(r["cost"]["m"]["a_ms"].get<double>() - 0.5) < 1e-3);
+    CHECK(std::fabs(r["cost"]["m"]["b_ms"].get<double>() - 1e-6) < 1e-9);
+    /* 16 tokens at positions 0..15: 0.5 * 16 + 1e-6 * 256 ms. */
+    dw::add_reuse("m", 16, 16 * 16);
+    const json r2 = dw::report(90);
+    CHECK_EQ(r2["reuse"]["total"]["m"]["tokens"].get<int64_t>(), 32);
+    CHECK(std::fabs(r2["reuse"]["total"]["m"]["saved_s"].get<double>() - 0.0) < 0.05);
+
+    /* The counts and the curve survive a restart through the file. */
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const std::string path = dir + "/disk-writes.json";
+    dw::reset_for_test();
+    dw::init(path);
+    dw::add_reuse("m", 1000000, 1000000LL * 1000000LL);
+    dw::fit_prefill_cost("m", s);
+    REQUIRE(dw::flush());
+    dw::reset_for_test();
+    dw::init(path);
+    const json r3 = dw::report(90);
+    CHECK_EQ(r3["reuse"]["total"]["m"]["tokens"].get<int64_t>(), 1000000);
+    /* 0.5 * 1e6 + 1e-6 * 1e12 ms = 1.5e6 ms = 1500 s. */
+    CHECK(std::fabs(r3["reuse"]["total"]["m"]["saved_s"].get<double>() - 1500.0) < 1.0);
+    dw::reset_for_test();
+}
+
 TEST(each_request_row_written_counts_in_the_write_ledger) {
     const std::string dir = temp_dir();
     REQUIRE(!dir.empty());

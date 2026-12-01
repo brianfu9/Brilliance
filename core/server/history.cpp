@@ -1143,6 +1143,19 @@ std::string History::requests_page(const RequestsQuery& q) const {
     return out.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+std::vector<disk_writes::PrefillSample> History::prefill_samples(const std::string& model) const {
+    std::vector<disk_writes::PrefillSample> out;
+    std::lock_guard<std::mutex> lg(log_mu_);
+    const Log* g = find_log_locked(model);
+    if (!g) return out;
+    out.reserve(g->recent.size());
+    for (const json& h : g->recent) {
+        if (num0(h, "code") != 200) continue;
+        out.push_back({ num0(h, "in"), num0(h, "cache"), num0(h, "pms") });
+    }
+    return out;
+}
+
 std::string History::requests_body(const std::string& model) const {
     RequestsQuery q;
     q.model = model;

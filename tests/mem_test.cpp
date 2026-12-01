@@ -4589,6 +4589,51 @@ TEST(a_restore_keeps_the_host_copy_so_the_entry_lands_clean) {
     CHECK(std::find(clean.begin(), clean.end(), bh(5)) != clean.end());
 }
 
+TEST(an_entry_the_snapshot_file_restored_counts_as_file_reuse_only_on_its_first_promotion) {
+    /* (local) The prefill the file saved is counted once per restored entry: the first promotion
+     * carries from_file and its depth, a later one (after the VRAM copy was dropped again) does
+     * not, and neither does a fresh entry the engine computed itself. */
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    const int32_t slot = t.arena().alloc();
+    REQUIRE(slot >= 0);
+    CHECK_OK(t.import_host_rec(bh(8), slot, 6, 1 * SEC));
+
+    TierJob up;
+    REQUIRE(t.plan_promote(bh(8), &up));
+    CHECK(up.from_file);
+    CHECK_EQ(up.depth, 6);
+    up.blocks = {80};
+    up.started = true;
+    t.report(up, true, 2 * SEC);
+    CHECK(t.tier_of(bh(8)) == KVTier::Device);
+
+    REQUIRE(drop_now(t, bh(8)));                   /* the VRAM copy goes; the host copy stays */
+    TierJob again;
+    REQUIRE(t.plan_promote(bh(8), &again));
+    CHECK(!again.from_file);                       /* already counted */
+
+    /* A promotion that never started leaves the mark for the next one. */
+    const int32_t slot2 = t.arena().alloc();
+    REQUIRE(slot2 >= 0);
+    CHECK_OK(t.import_host_rec(bh(9), slot2, 0, 1 * SEC));
+    TierJob cut;
+    REQUIRE(t.plan_promote(bh(9), &cut));
+    CHECK(cut.from_file);
+    t.report(cut, false);                          /* not started: stays on the host tier */
+    TierJob retry;
+    REQUIRE(t.plan_promote(bh(9), &retry));
+    CHECK(retry.from_file);
+
+    /* An entry this process computed is never file reuse. */
+    t.note_used(bh(10), {100}, 3 * SEC);
+    copy_now(t);
+    REQUIRE(drop_now(t, bh(10)));
+    TierJob own;
+    REQUIRE(t.plan_promote(bh(10), &own));
+    CHECK(!own.from_file);
+}
+
 TEST(only_what_a_turn_added_is_copied_after_a_restore) {
     IdleTiers t;
     CHECK_OK(t.configure(tier_config(64 * 1024, 1024)));

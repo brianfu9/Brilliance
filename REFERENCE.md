@@ -669,12 +669,12 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `RADIANCE_HOST_DEVICES` | fakes N devices on the host backend, to test tensor parallel without cards | 1 | 1 up to the fake-device limit | developer | `core/device/host.cpp:296` |
 | `RADIANCE_HOST_VRAM_MIB` | the host backend's fake per-device VRAM | half of RAM, split over the fake devices | MiB | developer | `core/device/host.cpp:320` |
 | `RADIANCE_PINNED_NUMA_NODE` | `memory.pinned-numa-node` for a tool that reads no YAML. **Windows:** no effect (Linux AQL backend only). | unset | node number | developer | `core/device/aql.cpp:4468` |
-| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:4681` |
+| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:4693` |
 | `RADIANCE_H3_LANES` | MiniMax-H3: the lanes kept at once, at most the plugin's own (local) | the plugin's (2) | 1 or more | operator | `arch/minimaxh3/minimaxh3.cpp:211` |
 | `RADIANCE_H3_MAX_AREA` | MiniMax-H3: a smaller pixel limit for one frame (local) | the plugin's | pixels | operator | `arch/minimaxh3/minimaxh3.cpp:195` |
 | `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3500` |
 | `RADIANCE_HISTORY_BODIES` | 0 stops keeping request and reply bodies beside the request log (local) | kept | 0 or unset | operator | `core/server/server.cpp:1125` |
-| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3586` |
+| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3589` |
 | `RADIANCE_DASHBOARD_PAGE` | built HTML file (`dist/index.html`) served in place of the compiled-in dashboard page, re-read on each load | unset (compiled-in page) | file path | operator | `core/server/dashboard.cpp:1010` |
 
 ### Calibration (for converting models)
@@ -746,7 +746,7 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_HEAT_MIN_GAIN` | expert heat: the smallest expected gain a promotion must show | built in | number >= 0 | developer | `core/engine_bringup.cpp:5039` |
 | `RADIANCE_HEAT_CREDIT_CAP` | expert heat: the cap on an expert's accumulated credit | built in | number >= 0 | developer | `core/engine_bringup.cpp:5040` |
 | `RADIANCE_HEAT_MOVES` | expert heat: promotions a step may start | built in | whole number | developer | `core/engine_bringup.cpp:5042` |
-| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:3761` |
+| `RADIANCE_ROUTE_TRACE` | writes every routed step's expert choices to this file, for rad-heat-replay (needs expert heat on) | unset | file | developer | `core/engine.cpp:3773` |
 | `RADIANCE_XS_PACE` | expert streaming: promotion copies started a routed layer; -1 spreads them over the pass | 0 with a drafter, -1 without | whole number | developer | `core/engine_bringup.cpp:4998` |
 | `RADIANCE_XS_EARLY_PUBLISH` | expert streaming: `0` publishes landed promotions behind the pass instead of before it | on | 0 \| 1 | developer | `core/engine_bringup.cpp:6673` |
 | `RADIANCE_HY4_JUNCTION` | Hy4-flash: the iHC junction in one launch (rmsnorm_ihc_junction). **Off by default on Windows** (the unfused chain); `1` turns the plain row on there; `hy4-4card-dfly` and `hy4-4card-dfly-u4` set it, with the pipelined prefill. The fused all-reduce twin is not built on Windows | Windows: off (on in the Hy4 four-card profiles); Linux: on | 0 \| 1 | developer | `arch/hyv4flash/hyv4flash_common.h:666` |

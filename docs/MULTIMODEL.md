@@ -833,8 +833,19 @@ sizes are rescanned at most once a minute. `disk.writes` is the write ledger
 90 days with `total` over every day kept. It is current at every call, and it is kept in
 `<RADIANCE_HISTORY_DIR>/disk-writes.json` (saved with the scan, and at exit after the models' last
 saves), so it survives restarts and prefix-cache file rewrites. It counts the bytes the server hands
-to the operating system; the drive writes somewhat more. The dashboard's Overview draws it as the
-Disk writes panel and, when no model can park, as the Disk writes tile in the Parked tile's place.
+to the operating system; the drive writes somewhat more. The dashboard's Overview shows today's
+writes in the Parked tile's place when no model can park.
+
+`disk.writes.reuse` is what the prefix-cache files gave back: `days` (`{day: {model: {tokens,
+saved_s}}}`) and `total`. A token counts when a request first uses an entry that the model's
+`prefix-cache-file` restored at load, and only then: the entry's mark (`TierJob::from_file` in
+`core/mem/kvtier.h`) clears at that promotion, so a later hit on the same entry, and every hit on an
+entry the process computed itself, counts nothing. `saved_s` is the prefill those tokens would have
+taken, from the model's cost curve `T(n) = a*n + b*n^2` ms in `disk.writes.cost` (`{model: {a_ms,
+b_ms, samples, fitted}}`), fitted at each disk scan to the prefills of the model's last 500 finished
+requests (at least 30 of 512 or more computed tokens; the last good fit is kept in the file). It is
+absent until a model has a curve. The curve averages over whatever else the card ran, so `saved_s`
+is an estimate, not a measurement.
 
 ---
 

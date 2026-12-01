@@ -3654,10 +3654,21 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             /* Rebind every entry that came back, not only the leading run: the tiers already
              * marked each resident at its new blocks. A job's blocks are one per entry slot. */
             const std::vector<int32_t>& cg = pc.entry_groups();
+            /* (local) Tokens of entries the snapshot file restored, landing for the first time
+             * since the load: the prefill the file saved, counted once per entry (TierJob::
+             * from_file). `pos2` is the sum of (2p + 1) over their positions p, the quadratic
+             * half of a prefill cost a*n + b*n^2 (disk_writes::add_reuse). */
+            int64_t file_tok = 0, file_pos2 = 0;
+            const int64_t bs = pc.block_size();
             for (size_t i = 0; i < jobs.size(); ++i) {
                 TierJob& j = jobs[i];
                 if (!ok[i]) { res = RestoreResult::Cut; continue; }
                 const int rb = pc.rebind(j.key, j.blocks);
+                if (rb == RAD_OK && j.from_file && bs > 0) {
+                    const int64_t p0 = j.depth * bs, p1 = p0 + bs;
+                    file_tok += bs;
+                    file_pos2 += p1 * p1 - p0 * p0;
+                }
                 if (rb != RAD_OK) {
                     /* No entry to land in: release the reserved blocks and forget the tier record,
                      * which would otherwise release them later from under their next owner. */
@@ -3668,6 +3679,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 }
             }
             ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
+            if (file_tok > 0) disk_writes::add_reuse(cfg_.served_model_name, file_tok, file_pos2);
             return res;
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix

@@ -64,7 +64,12 @@ export interface FleetDisk {
   parts: { key: string; label: string; bytes: number; path?: string }[]
   /** (local) The write ledger: bytes the fleet's own files wrote, by local day and source
    * ("kvsnap:<model>", "history", "bodies"), the last 90 days; `total` covers every day kept. */
-  writes?: { since?: string | null; days: Record<string, Record<string, number>>; total: Record<string, number> }
+  writes?: {
+    since?: string | null; days: Record<string, Record<string, number>>; total: Record<string, number>
+    /** (local) Prefill the prefix-cache files saved: tokens first taken from a file-restored entry,
+     * once per entry per load, and the time they would have taken (absent with no cost curve). */
+    reuse?: { days: Record<string, Record<string, { tokens: number; saved_s?: number }>>; total: Record<string, { tokens: number; saved_s?: number }> }
+  }
 }
 
 // What the page reads of each route's object. Every field read is declared here (the compiler

@@ -3,13 +3,13 @@ import { useCallback, useEffect, useMemo } from "react"
 import { ModelLoad } from "@/components/model-load"
 import { ModelSwitch } from "@/components/model-switch"
 import { Chart, Legend, type Line } from "@/components/chart"
-import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
+import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, type Part } from "@/components/bits"
 import { FleetActivity } from "@/components/activity/FleetActivity"
 import { QueuePanel } from "@/components/activity/QueuePanel"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Fleet, FleetDisk, FleetModel } from "@/lib/api"
-import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
+import { bytesParts, fBytes, fDur, fin, fNum } from "@/lib/format"
 import { fleet as fleetScope, useFleetRequestLog, useScope, type Series } from "@/lib/store"
 import { hrefOf, overviewHref, useRange, useRoute } from "@/lib/ui"
 import { RangeToggle } from "@/components/range"
@@ -86,7 +86,7 @@ export function Overview() {
   const [cv, cu] = bytesParts(onCards)
   const [hv, hu] = bytesParts(hostBytes)
   // (local) A fleet whose every model is `park: {ram: never}` never parks one, so its Parked tile
-  // would read 0 for good: that slot shows the free space of the drive with the fleet's files.
+  // would read 0 for good: that slot shows today's disk writes and the prefill the cache files saved.
   const canPark = f.models.some((m) => (m.park?.ram ?? "allowed") !== "never")
   const disk = f.disk && f.disk.total_bytes > 0 ? f.disk : null
   const wr = writeStats(disk)
@@ -107,7 +107,7 @@ export function Overview() {
           <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
         ) : (
           <Kpi label="Disk writes today" value={wv} unit={wu}
-            detail={wr.days > 1 ? `${fBytes(wr.avg)}/day over ${wr.days} days · ${fBytes(wr.all)} since ${wr.since}` : `${fBytes(disk.free_bytes)} free on ${disk.volume}`} />
+            detail={[wr.days > 1 ? `avg ${fBytes(wr.avg)}/day` : "", wr.saved !== null ? `${fDur(wr.saved)} prefill saved` : ""].filter(Boolean).join(" · ") || `${fBytes(disk.free_bytes)} free`} />
         )}
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
         <Kpi label="Restores" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
@@ -194,12 +194,7 @@ export function Overview() {
 
       <div className="grid gap-3 xl:grid-cols-2">
         {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} />)}
-        {f.disk && f.disk.total_bytes > 0 && <DiskPanel disk={f.disk} hueOf={hueOf} />}
       </div>
-
-      <Panel title="State over time" description="Each model's state across the time range">
-        <StateStrip models={f.models} data={scope.series} version={scope.version} range={range} />
-      </Panel>
 
       <QueuePanel
         models={f.models}
@@ -262,66 +257,17 @@ function dayKey(t: Date): string {
 }
 const sumOf = (o: Record<string, number> | undefined) => Object.values(o ?? {}).reduce((a, b) => a + b, 0)
 
-/** (local) Today's writes, the mean of the last 7 days that have any (today included), and the total. */
+/** (local) Today's writes, the mean of the last 7 days that have any (today included), and the
+ * prefill the cache files saved today (null when no model has a cost curve or nothing was reused). */
 function writeStats(d: FleetDisk | null) {
   const w = d?.writes
-  const today = sumOf(w?.days[dayKey(new Date())])
+  const day = dayKey(new Date())
+  const today = sumOf(w?.days[day])
   const keys = Object.keys(w?.days ?? {}).sort().slice(-7)
   const avg = keys.length ? keys.reduce((a, k) => a + sumOf(w!.days[k]), 0) / keys.length : 0
-  return { today, avg, days: keys.length, all: sumOf(w?.total), since: w?.since ?? "" }
-}
-
-const SOURCE_LABEL: Record<string, string> = { history: "Request history", bodies: "Request bodies" }
-
-/** (local) The drive wear the fleet's own files cause: what each source wrote, a column a day for
- * the last 30 days, with each source's total since the ledger began. The drive's free space is a
- * footnote, as is what the fleet's files hold on it now. */
-function DiskPanel({ disk: d, hueOf }: { disk: FleetDisk; hueOf: Map<string, string> }) {
-  const w = d.writes
-  const other = ["var(--series-6)", "var(--series-7)", "var(--series-8)", "var(--series-5)"]
-  const sources = Object.keys(w?.total ?? {}).sort((a, b) => (w!.total[b] ?? 0) - (w!.total[a] ?? 0))
-  let k = 0
-  const colorOf = new Map(sources.map((s) => {
-    const model = s.startsWith("kvsnap:") ? s.slice(7) : ""
-    return [s, (model && hueOf.get(model)) || other[k++ % other.length]] as const
-  }))
-  const labelOf = (s: string) => s.startsWith("kvsnap:") ? `${s.slice(7)} prefix cache` : SOURCE_LABEL[s] ?? s
-  const days: string[] = []
-  for (let i = 29; i >= 0; i--) {
-    const t = new Date()
-    t.setDate(t.getDate() - i)
-    days.push(dayKey(t))
-  }
-  const peak = Math.max(1, ...days.map((k) => sumOf(w?.days[k])))
-  const legend: Part[] = sources.map((s) => ({ key: s, label: labelOf(s), value: w!.total[s], color: colorOf.get(s)!, text: fBytes(w!.total[s]) }))
-  const stats = writeStats(d)
-  const held = d.parts.reduce((a, p) => a + p.bytes, 0)
-  return (
-    <Panel title={<span className="flex items-baseline gap-2">Disk writes<span className="text-xs font-normal text-muted-foreground">{d.volume} · last 30 days</span></span>}
-      action={<span className="num text-xs text-muted-foreground">{stats.all > 0 ? `${fBytes(stats.all)} since ${stats.since}` : "nothing written yet"}</span>}>
-      <div className="flex flex-col gap-3">
-        <div className="flex h-32 items-end gap-px" role="img" aria-label="Bytes written each day, by source">
-          {days.map((day) => {
-            const srcs = w?.days[day] ?? {}
-            const total = sumOf(srcs)
-            return (
-              <div key={day} className="flex h-full min-w-0 flex-1 flex-col-reverse" title={`${day}: ${fBytes(total)}` + sources.filter((s) => srcs[s]).map((s) => `\n${labelOf(s)} ${fBytes(srcs[s])}`).join("")}>
-                {sources.filter((s) => srcs[s] > 0).map((s) => (
-                  <div key={s} style={{ height: `${(srcs[s] / peak) * 100}%`, background: colorOf.get(s) }} />
-                ))}
-                {total === 0 && <div className="h-px bg-border" />}
-              </div>
-            )
-          })}
-        </div>
-        <div className="flex justify-between text-xs text-muted-foreground"><span>{days[0]}</span><span>peak {fBytes(peak)}/day</span><span>today</span></div>
-        {legend.length > 0 && <PartLegend parts={legend} className="content-start" />}
-        <span className="text-xs text-muted-foreground">
-          {`Bytes the server handed to the drive; the drive itself writes somewhat more. ${fBytes(d.free_bytes)} free of ${fBytes(d.total_bytes)}; the fleet's files hold ${fBytes(held)}.`}
-        </span>
-      </div>
-    </Panel>
-  )
+  const reused = Object.values(w?.reuse?.days[day] ?? {}).filter((r) => fin(r.saved_s))
+  const saved = reused.length ? reused.reduce((a, r) => a + (r.saved_s ?? 0), 0) : null
+  return { today, avg, days: keys.length, saved }
 }
 
 const UNREPORTED = "not available on Windows"
@@ -363,60 +309,4 @@ function Gauge({ label, value, none, data, k, max }: { label: string; value: str
   )
 }
 
-/** One row a model: its state as coloured runs along the window. */
-function StateStrip({ models, data, version, range }: { models: FleetModel[]; data: Series; version: number; range: number }) {
-  const rows = useMemo(() => {
-    const end = data.end, start = end - range, lo = data.firstAfter(start)
-    return models.map((m) => {
-      const col = data.col("s:" + m.id) ?? []
-      const runs: { a: number; b: number; s: string }[] = []
-      for (let i = lo; i < data.t.length; ++i) {
-        const v = col[i]
-        if (v == null) continue
-        const s = STATE_OF_CODE[v] ?? "cold"
-        const a = i === lo ? Math.max(start, data.t[i] - 1) : data.t[i - 1], b = data.t[i]
-        const last = runs[runs.length - 1]
-        if (last && last.s === s && a - last.b < 2.5) last.b = b
-        else runs.push({ a, b, s })
-      }
-      return { id: m.id, runs }
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models.map((m) => m.id).join("|"), data, version, range])
-  const end = data.end, start = end - range
-  const ticks = [0, 0.25, 0.5, 0.75, 1]
-  const seen = new Set(rows.flatMap((r) => r.runs.map((x) => x.s)))
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="grid grid-cols-[minmax(6rem,10rem)_1fr] items-center gap-x-3 gap-y-1.5">
-        {rows.map((r) => (
-          <div key={r.id} className="contents">
-            <a href={hrefOf(r.id)} className="truncate text-sm">{r.id}</a>
-            <div className="relative h-5 overflow-hidden rounded bg-muted/50">
-              {r.runs.map((x, i) => (
-                <Tooltip key={i}>
-                  <TooltipTrigger render={<div className="absolute inset-y-0" style={{ left: (100 * (x.a - start)) / range + "%", width: Math.max(0.3, (100 * (x.b - x.a)) / range) + "%", background: stateOf(x.s).tone, opacity: x.s === "cold" ? 0.35 : 0.9 }} />} />
-                  <TooltipContent>{stateOf(x.s).label} · {fClock(x.a, true)} to {fClock(x.b, true)} · {fDur(x.b - x.a)}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
-          </div>
-        ))}
-        <div />
-        <div className="num relative h-4 text-[11px] text-muted-foreground">
-          {ticks.map((p) => (
-            <span key={p} className={"absolute top-0 whitespace-nowrap" + (p === 0.25 || p === 0.75 ? " hidden lg:inline" : "")} style={p === 0 ? { left: 0 } : p === 1 ? { right: 0 } : { left: p * 100 + "%", transform: "translateX(-50%)" }}>
-              {end ? fClock(start + p * range, range <= 600) : ""}
-            </span>
-          ))}
-        </div>
-      </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        {["resident", "loading", "waiting", "parked", "cold", "failed"].filter((s) => seen.has(s)).map((s) => (
-          <span key={s} className="inline-flex items-center gap-1.5"><StateDot state={s} />{stateOf(s).label}</span>
-        ))}
-      </div>
-    </div>
-  )
-}
 export { Legend }

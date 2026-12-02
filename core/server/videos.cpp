@@ -453,26 +453,24 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         ApiError e;
         if (validate_refs(refs, info, &e) < 0) return error_response(e, req.peer);
     }
-    /* At most one keyframe of each, not with reference media, and only with a video encoder. */
+    /* At most one keyframe of each, and only with a video encoder. May combine with ref_* parts
+     * under task=ref2va (validated above). */
     {
         int n_first = 0, n_last = 0;
         for (const gen::VideoRefMedia& m : keys)
             if (m.kind == gen::VideoRefMedia::FIRST_FRAME) ++n_first; else ++n_last;
         if (n_first > 1) return bad("first_frame", "at most one first_frame part");
         if (n_last > 1) return bad("last_frame", "at most one last_frame part");
-        /* A keyframe's <Picture N> counts the pictures present, as ComfyUI numbers them: a last
-         * frame alone is <Picture 1>. */
+        /* A keyframe's <Picture N> numbers after any ref_image_1..K so ref_image_1 stays
+         * <Picture 1> and keyframe-only calls stay 1 (first) / 2 (last). */
+        int32_t n_ref_img = 0;
+        for (const gen::VideoRefMedia& m : refs)
+            if (m.kind == gen::VideoRefMedia::IMAGE) ++n_ref_img;
         for (gen::VideoRefMedia& m : keys)
-            m.index = m.kind == gen::VideoRefMedia::LAST_FRAME && n_first ? 2 : 1;
-        if (!keys.empty()) {
-            if (info.max_enc_side <= 0)
-                return bad("first_frame", "this model has no video encoder, so it cannot pin a "
-                                          "keyframe");
-            if (!refs.empty())
-                return bad("first_frame", "a keyframe completion conditions on its pinned frames, "
-                                          "not on reference media: give first_frame/last_frame or "
-                                          "the ref_* parts, not both");
-        }
+            m.index = n_ref_img + (m.kind == gen::VideoRefMedia::LAST_FRAME && n_first ? 2 : 1);
+        if (!keys.empty() && info.max_enc_side <= 0)
+            return bad("first_frame", "this model has no video encoder, so it cannot pin a "
+                                      "keyframe");
         /* A named keyframe task carries its frames. */
         if (!kf_task.empty()) {
             if ((kf_task == "i2va" || kf_task == "fl2va") && n_first < 1)

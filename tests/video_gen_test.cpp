@@ -1455,6 +1455,53 @@ TEST(unipc_stages_wan_timesteps_and_coefficients_for_each_video_step) {
     }
 }
 
+TEST(plan_small_keys_encodes_refs_before_small_steps) {
+    VideoFixture f;
+    f.build();
+    f.prog.video_gen.upscale_max = 4.0;
+    f.prog.video_gen.upscale_refine = 1;
+    with_tower(f, 16);
+    CHECK_OK(f.start_refs());
+    std::string why;
+    auto r = f.req(1, 4);
+    r->tokens = { 1, 700, 701, 2, 3 };
+    r->width = 64;
+    r->height = 64;
+    r->upscale = 2.0;
+    r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
+    r->media = picture_media(6, 1);
+    gen::VideoRefMedia kf = picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 2, 64, 64);
+    kf.small_w = 32;
+    kf.small_h = 32;
+    kf.small_pixels.assign((size_t)32 * 32 * 3, 2.0f);
+    r->refs.push_back(kf);
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+
+    std::string kinds;
+    std::vector<int32_t> enc_kinds;
+    std::vector<int32_t> enc_sides;
+    for (int i = 0; i < 24; ++i) {
+        const RadBatch* b = f.drv.next(i);
+        if (!b) break;
+        const RadVideoGenBatch* V = b->vgen_b;
+        kinds += b->gen == RAD_GEN_PASS_VENCODE ? 'E' : kind_of(b->gen);
+        if (b->gen == RAD_GEN_PASS_VENCODE) {
+            enc_kinds.push_back(V->enc_kind);
+            enc_sides.push_back(V->enc_width);
+        }
+        f.answer(10 * i);
+        CHECK_OK(f.drv.done());
+    }
+    /* small first_frame + ref_image_1 encode BEFORE small steps; only full first_frame after U. */
+    CHECK_EQ(kinds, std::string("EECSSUESAD"));
+    REQUIRE_EQ(enc_kinds.size(), (size_t)3);
+    CHECK_EQ(enc_kinds[0], (int32_t)RAD_ENC_KEYFRAME);
+    CHECK_EQ(enc_sides[0], 32);
+    CHECK_EQ(enc_kinds[1], (int32_t)RAD_ENC_IMAGE);
+    CHECK_EQ(enc_kinds[2], (int32_t)RAD_ENC_KEYFRAME);
+    CHECK_EQ(enc_sides[2], 64);
+}
+
 RAD_TEST_MAIN()
 
 

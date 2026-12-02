@@ -1458,4 +1458,34 @@ TEST(stop_videos_cancels_inflight_jobs_cleanly_after_delete) {
     for (const auto& req : v.gen.got) CHECK(req->ticket->cancel.load());
 }
 
+TEST(ref2va_combines_ref_image_and_first_frame_with_sequential_picture_labels) {
+    FakeVideoGen gen;
+    FakeMultimodal mm;
+    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
+    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        d.videos = &gen;
+        d.mm = &mm;
+        o.video_model = true;
+        gen.inf.enc_ratio = 16;
+        gen.inf.max_enc_side = 512;
+        gen.inf.max_ref_images = 9;
+    } }));
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/videos";
+    q.form = { FormPart{ "prompt", "", "", "continue" },
+               FormPart{ "size", "", "", "256x256" },
+               FormPart{ "task", "", "", "ref2va" },
+               FormPart{ "ref_image_1", "id.png", "image/png", "PI" },
+               FormPart{ "first_frame", "f.png", "image/png", "PF" } };
+    HttpResponse r = f->srv->router().dispatch(q);
+    REQUIRE_EQ(r.status, 200);
+    const gen::VideoRequest& g = gen.last();
+    REQUIRE_EQ(g.refs.size(), (size_t)2);
+    CHECK_EQ(g.refs[0].kind, gen::VideoRefMedia::IMAGE);
+    CHECK_EQ(g.refs[0].index, 1);
+    CHECK_EQ(g.refs[1].kind, gen::VideoRefMedia::FIRST_FRAME);
+    CHECK_EQ(g.refs[1].index, 2);
+}
+
 RAD_TEST_MAIN()

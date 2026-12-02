@@ -378,10 +378,11 @@ enum : int {
 enum { kEncMaxSide = 256, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
 /* A keyframe is encoded at the video's size, up to the whole canvas, as one frame, which the
  * temporal downsamplers do not shrink: every level holds at least this many frames at 256 x 256,
- * the canvas's area. */
+ * the canvas's area. Nine reference images (0..8), three reference videos (9..11), and two
+ * keyframes (12..13) each hold a dedicated video slot in b_evc. */
 enum { kEncOneFrames = ((int64_t)kDefW * kDefH + (int64_t)kEncMaxSide * kEncMaxSide - 1) /
                        ((int64_t)kEncMaxSide * kEncMaxSide) };
-enum { kEncSlotsV = 12, kEncSlotsA = 7 };
+enum { kEncSlotsV = 14, kEncSlotsA = 7 };
 enum { kEncSlotRowsV = 82 * (kEncMaxSide / 32) * (kEncMaxSide / 32),
        kEncSlotRowsA = kAudioCh * (kEncMaxSamples / kAudioHop) };
 
@@ -1988,15 +1989,15 @@ static bool aenc_geom(int64_t samples, int64_t ch, int32_t* out) {
     return true;
 }
 
-/* A media's first row in b_evc / b_enca: nine pictures then three videos, three videos'
- * soundtracks then three standalone ones and the song guide. A request with picture keyframes
- * carries no references, so its two keyframes take the first two pictures' rows. -1 for no
- * slot. */
+/* A media's first row in b_evc / b_enca: nine pictures (0..8), three videos (9..11), then two
+ * keyframes (12..13); three videos' soundtracks then three standalone ones and the song guide.
+ * Keeping keyframes in dedicated slots allows combined ref2va + first_frame/last_frame
+ * conditioning. -1 for no slot. */
 static int64_t venc_slot_row(int32_t kind, int32_t slot) {
     int64_t idx = -1;
     if (kind == RAD_ENC_IMAGE && slot >= 1 && slot <= 9) idx = slot - 1;
-    else if (kind == RAD_ENC_KEYFRAME && slot >= 1 && slot <= 2) idx = slot - 1;
     else if (kind == RAD_ENC_VIDEO && slot >= 1 && slot <= 3) idx = 9 + slot - 1;
+    else if (kind == RAD_ENC_KEYFRAME && slot >= 1 && slot <= 2) idx = 12 + slot - 1;
     return idx < 0 ? -1 : idx * (int64_t)kEncSlotRowsV;
 }
 static int64_t aenc_slot_row(int32_t kind, int32_t slot) {

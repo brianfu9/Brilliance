@@ -80,7 +80,8 @@ private:
  * standalone soundtrack, the first or last frame, or a song guide (a soundtrack pinned from frame
  * `frame` of the video on, a keyframe without a picture: ComfyUI's MiniMaxH3AddGuide). `index` is
  * its number within its kind from 1 (VIDEO_AUDIO i is VIDEO i's soundtrack); a keyframe's is its
- * <Picture N> in the prompt, 1 the first and 2 the last. */
+ * <Picture N> in the prompt, numbered after any reference images (1 the first and 2 the last when
+ * there are no ref images). */
 struct VideoRefMedia {
     enum Kind : int32_t {
         IMAGE = 0, VIDEO = 1, VIDEO_AUDIO = 2, AUDIO = 3, FIRST_FRAME = 4, LAST_FRAME = 5,

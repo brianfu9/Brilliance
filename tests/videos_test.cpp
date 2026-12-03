@@ -1245,8 +1245,7 @@ TEST(a_song_guide_rides_keyframes_and_text) {
 }
 
 /* Everything about a song guide that cannot be right is refused naming its field, before anything
- * is queued; keyframes and reference media still exclude each other, guide or not. The capability
- * says whether the model takes one. */
+ * is queued. The capability says whether the model takes one. */
 TEST(a_song_guide_is_refused_naming_its_field) {
     GuideServer s;
     CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "124" } }), std::string("guide_frame"));
@@ -1257,10 +1256,6 @@ TEST(a_song_guide_is_refused_naming_its_field) {
     CHECK_EQ(s.refused({ kSong, kSong }), std::string("guide_audio"));
     CHECK_EQ(s.refused({ FormPart{ "guide_audio", "s.wav", "audio/wav", "" } }),
              std::string("guide_audio"));
-    CHECK_EQ(s.refused({ FormPart{ "task", "", "", "ref2va" },
-                         FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
-                         FormPart{ "first_frame", "f.png", "image/png", "PF" }, kSong }),
-             std::string("first_frame"));
     HttpRequest mq;
     mq.method = "GET";
     mq.path = "/v1/models";

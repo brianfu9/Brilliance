@@ -4641,8 +4641,10 @@ workflow, and is otherwise read off the parts:
   channels), at most 15.6 s, and cut where the video ends. It is not named in the prompt, and it goes with any task: with text alone, with
   keyframes or with reference media. A frame outside the video is refused naming `guide_frame`.
 
-A request carries keyframes or reference media, not both: each is shown to the text encoder as a
-`<Picture N>` counted from 1. A song guide goes with either. `capabilities` reports the counts a
+A request may carry keyframes (`first_frame`, `last_frame`), reference media (`task=ref2va`), or
+both together under `task=ref2va`: each picture is shown to the text encoder as `<Picture N>`
+counted from 1, with keyframes numbered after any reference images. A song guide goes with any of
+them. `capabilities` reports the counts a
 model takes (`video_max_ref_images` and the rest) and whether it takes a song guide
 (`video_guide_audio`). Every reference adds rows to each step, so
 many large ones may need a larger `max-model-len`; a request that does not fit, or whose

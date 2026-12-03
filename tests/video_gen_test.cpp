@@ -1564,9 +1564,6 @@ TEST(plan_small_keys_encodes_refs_before_small_steps) {
     CHECK_EQ(enc_sides[2], 64);
 }
 
-RAD_TEST_MAIN()
-
-
 TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
     VideoFixture f;
     f.build();
@@ -1608,3 +1605,5 @@ TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
         CHECK_EQ(n, frames);
     }
 }
+
+RAD_TEST_MAIN()

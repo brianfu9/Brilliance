@@ -26,7 +26,8 @@ struct Ledger {
     std::map<std::string, std::map<std::string, int64_t>> days;   /* local date -> source -> bytes */
     std::map<std::string, std::map<std::string, Reuse>> reuse;    /* local date -> model -> reuse */
     std::map<std::string, Cost> cost;                             /* model -> prefill cost curve */
-    std::map<std::string, int64_t> last_save;                     /* model -> unix time of its last save */
+    /* model -> its saves of the last 24 h, oldest first: (unix time, bytes); the newest always */
+    std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> saves;
     std::string path;
     bool dirty = false;
 };
@@ -47,6 +48,15 @@ std::string today() {
     char d[16];
     std::snprintf(d, sizeof d, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     return d;
+}
+
+constexpr int64_t kWindowS = 86400;   /* the budget's rolling window */
+
+/* Drops saves older than the window, keeping the newest (the interval reads its time). */
+void trim_saves(std::vector<std::pair<int64_t, int64_t>>& v, int64_t now) {
+    size_t drop = 0;
+    while (drop + 1 < v.size() && now - v[drop].first >= kWindowS) ++drop;
+    v.erase(v.begin(), v.begin() + (long)drop);
 }
 
 void trim_locked(Ledger& l) {
@@ -145,30 +155,35 @@ void fit_prefill_cost(const std::string& model, const std::vector<PrefillSample>
     l.dirty = true;
 }
 
-int64_t bytes_today(const std::string& source) {
-    Ledger& l = ledger();
-    const std::string d = today();
-    std::lock_guard<std::mutex> lk(l.mu);
-    auto it = l.days.find(d);
-    if (it == l.days.end()) return 0;
-    auto s = it->second.find(source);
-    return s == it->second.end() ? 0 : s->second;
-}
-
-void note_save(const std::string& model) {
+void note_save(const std::string& model, int64_t bytes) {
     if (model.empty()) return;
     Ledger& l = ledger();
+    const int64_t now = (int64_t)std::time(nullptr);
     std::lock_guard<std::mutex> lk(l.mu);
-    l.last_save[model] = (int64_t)std::time(nullptr);
+    auto& v = l.saves[model];
+    v.emplace_back(now, std::max<int64_t>(bytes, 0));
+    trim_saves(v, now);
     l.dirty = true;
+}
+
+int64_t save_bytes_24h(const std::string& model) {
+    Ledger& l = ledger();
+    const int64_t now = (int64_t)std::time(nullptr);
+    std::lock_guard<std::mutex> lk(l.mu);
+    auto it = l.saves.find(model);
+    if (it == l.saves.end()) return 0;
+    int64_t sum = 0;
+    for (const auto& [t, b] : it->second)
+        if (now - t < kWindowS) sum += b;
+    return sum;
 }
 
 int64_t seconds_since_save(const std::string& model) {
     Ledger& l = ledger();
     std::lock_guard<std::mutex> lk(l.mu);
-    auto it = l.last_save.find(model);
-    if (it == l.last_save.end()) return -1;
-    return std::max<int64_t>((int64_t)std::time(nullptr) - it->second, 0);
+    auto it = l.saves.find(model);
+    if (it == l.saves.end() || it->second.empty()) return -1;
+    return std::max<int64_t>((int64_t)std::time(nullptr) - it->second.back().first, 0);
 }
 
 void init(const std::string& path) {
@@ -176,7 +191,7 @@ void init(const std::string& path) {
     std::map<std::string, std::map<std::string, int64_t>> read;
     std::map<std::string, std::map<std::string, Reuse>> read_reuse;
     std::map<std::string, Cost> read_cost;
-    std::map<std::string, int64_t> read_saves;
+    std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> read_saves;
     {
         std::ifstream in(path, std::ios::binary);
         if (in) {
@@ -205,8 +220,12 @@ void init(const std::string& path) {
                     read_cost[m] = k;
                 }
             if (j.is_object() && j.contains("saves") && j["saves"].is_object())
-                for (const auto& [m, t] : j["saves"].items())
-                    if (t.is_number()) read_saves[m] = t.get<int64_t>();
+                for (const auto& [m, list] : j["saves"].items()) {
+                    if (!list.is_array()) continue;
+                    for (const auto& e : list)
+                        if (e.is_array() && e.size() == 2 && e[0].is_number() && e[1].is_number())
+                            read_saves[m].emplace_back(e[0].get<int64_t>(), e[1].get<int64_t>());
+                }
         }
     }
     std::lock_guard<std::mutex> lk(l.mu);
@@ -219,11 +238,20 @@ void init(const std::string& path) {
             read_reuse[day][m].pos2 += r.pos2;
         }
     for (const auto& [m, c] : l.cost) read_cost[m] = c;   /* a fit made before init is newer */
-    for (const auto& [m, t] : l.last_save) read_saves[m] = std::max(read_saves[m], t);
+    {
+        /* Saves counted before init are newer than the file's. */
+        const int64_t now = (int64_t)std::time(nullptr);
+        for (const auto& [m, v] : l.saves)
+            read_saves[m].insert(read_saves[m].end(), v.begin(), v.end());
+        for (auto& [m, v] : read_saves) {
+            std::sort(v.begin(), v.end());
+            trim_saves(v, now);
+        }
+    }
     l.days = std::move(read);
     l.reuse = std::move(read_reuse);
     l.cost = std::move(read_cost);
-    l.last_save = std::move(read_saves);
+    l.saves = std::move(read_saves);
     l.path = path;
     trim_locked(l);
 }
@@ -250,7 +278,11 @@ bool flush() {
         for (const auto& [model, c] : l.cost)
             cost[model] = { { "a_ms", c.a }, { "b_ms", c.b }, { "samples", c.samples }, { "fitted", c.fitted } };
         Json saves = Json::object();
-        for (const auto& [model, t] : l.last_save) saves[model] = t;
+        for (const auto& [model, v] : l.saves) {
+            Json a = Json::array();
+            for (const auto& [t, b] : v) a.push_back(Json::array({ t, b }));
+            saves[model] = std::move(a);
+        }
         text = Json{ { "version", 1 }, { "days", std::move(days) }, { "reuse", std::move(reuse) },
                      { "cost", std::move(cost) }, { "saves", std::move(saves) } }.dump(1);
         path = l.path;
@@ -319,7 +351,7 @@ void reset_for_test() {
     l.days.clear();
     l.reuse.clear();
     l.cost.clear();
-    l.last_save.clear();
+    l.saves.clear();
     l.path.clear();
     l.dirty = false;
 }

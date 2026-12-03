@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <ctime>
 #include <fstream>
 #include <string>
 
@@ -378,30 +379,42 @@ TEST(the_write_ledger_counts_by_source_and_survives_a_restart) {
 
 /* (local) Every request row the history appends to its file is counted as a "history" write, to
  * the byte: the line and its newline. */
-TEST(the_ledger_counts_todays_bytes_and_keeps_each_models_last_save_across_a_restart) {
-    /* (local) The write bound reads today's bytes by source and the time of the model's last
-     * save; both come back from the file after a restart. */
+TEST(the_ledger_keeps_each_models_saves_of_the_last_24_hours_across_a_restart) {
+    /* (local) The write bound reads the bytes of the model's saves in the last 24 hours and the
+     * time of its newest save; both come back from the file after a restart. */
     namespace dw = rad::disk_writes;
     dw::reset_for_test();
     const std::string path = (std::filesystem::temp_directory_path() / "dw_saves_test.json").string();
     std::error_code ec;
     std::filesystem::remove(path, ec);
     dw::init(path);
-    CHECK_EQ(dw::bytes_today("kvsnap:m"), 0ll);
+    CHECK_EQ(dw::save_bytes_24h("m"), 0ll);
     CHECK_EQ(dw::seconds_since_save("m"), -1ll);
-    dw::add("kvsnap:m", 1000);
-    dw::add("kvsnap:m", 24);
-    dw::add("kvsnap:other", 7);
-    dw::note_save("m");
-    CHECK_EQ(dw::bytes_today("kvsnap:m"), 1024ll);
+    dw::note_save("m", 1000);
+    dw::note_save("m", 24);
+    dw::note_save("other", 7);
+    CHECK_EQ(dw::save_bytes_24h("m"), 1024ll);
+    CHECK_EQ(dw::save_bytes_24h("other"), 7ll);
     CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
     REQUIRE(dw::flush());
     dw::reset_for_test();
     CHECK_EQ(dw::seconds_since_save("m"), -1ll);
     dw::init(path);
-    CHECK_EQ(dw::bytes_today("kvsnap:m"), 1024ll);
+    CHECK_EQ(dw::save_bytes_24h("m"), 1024ll);
     CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
-    CHECK_EQ(dw::seconds_since_save("other"), -1ll);
+    CHECK_EQ(dw::seconds_since_save("none"), -1ll);
+    dw::reset_for_test();
+    /* A save older than the window no longer counts, but its time still feeds the interval. */
+    {
+        const int64_t old = (int64_t)std::time(nullptr) - 90000;
+        std::ofstream o(path, std::ios::binary | std::ios::trunc);
+        o << "{\"version\":1,\"saves\":{\"m\":[[" << old - 10 << ",500],[" << old << ",700]]}}";
+    }
+    dw::init(path);
+    CHECK_EQ(dw::save_bytes_24h("m"), 0ll);
+    CHECK(dw::seconds_since_save("m") >= 90000);
+    dw::note_save("m", 30);
+    CHECK_EQ(dw::save_bytes_24h("m"), 30ll);
     dw::reset_for_test();
     std::filesystem::remove(path, ec);
 }

@@ -114,15 +114,15 @@ void kvsnap_hash_str(uint64_t* h, const std::string& s);
 void kvsnap_hash_i64(uint64_t* h, int64_t v);
 
 /* (local) The write bound for --prefix-cache-file. A save is skipped when the model's saves wrote
- * `budget_bytes` or more today (any stop), or when a stop that is not final (a fleet unload or
- * swap) comes less than `min_interval_s` after the model's last save. A skipped save leaves the
- * file at its older generation, which the next load restores. With both on, one day writes at
- * most budget + one save, and unload saves come at most once per interval. */
+ * `budget_bytes` or more in the last 24 hours (any stop), or, with an interval set, when a stop
+ * that is not final (a fleet unload or swap) comes less than `min_interval_s` after the model's
+ * last save. A skipped save leaves the file at its older generation, which the next load
+ * restores. Any 24 hours write at most the budget plus one save. */
 struct KvSnapGate {
     bool    final_stop = true;      /* a shutdown, not an unload */
     int64_t since_last_s = -1;      /* seconds since the model's last save; -1 none known */
     int64_t min_interval_s = 0;     /* 0: no interval */
-    int64_t written_today = 0;      /* bytes the model's saves wrote today */
+    int64_t written_24h = 0;        /* bytes the model's saves wrote in the last 24 h */
     int64_t budget_bytes = 0;       /* 0: no budget */
 };
 /* "" to save; otherwise "budget" or "interval". */

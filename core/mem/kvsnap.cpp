@@ -1945,4 +1945,13 @@ int kvsnap_load(const std::string& path,
     return RAD_OK;
 }
 
+/* (local) kvsnap.h: the write bound for --prefix-cache-file. */
+std::string kvsnap_save_gate(const KvSnapGate& g) {
+    if (g.budget_bytes > 0 && g.written_today >= g.budget_bytes) return "budget";
+    if (!g.final_stop && g.min_interval_s > 0 && g.since_last_s >= 0 &&
+        g.since_last_s < g.min_interval_s)
+        return "interval";
+    return "";
+}
+
 }  /* namespace rad */

@@ -1927,7 +1927,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
         const int64_t out = m.parked && it != m.out.end() ? it->second : 0;
         expect[c] = std::min(std::max<int64_t>(m.charge - out, 0), dev_owner_bytes(owner, c));
     }
-    m.engine->request_stop(drain_ms);
+    m.engine->request_stop(drain_ms, /*final=*/g_stop.load());   /* (local) an unload, unless shutting down */
     if (m.serve.joinable()) m.serve.join();
     if (m.engine->prepare_unload() < 0) {
         /* All producers are joined, but the device can still read the allocations. Keeping

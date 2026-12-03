@@ -407,6 +407,34 @@ TEST(the_write_ledger_counts_by_source_and_survives_a_restart) {
 
 /* (local) Every request row the history appends to its file is counted as a "history" write, to
  * the byte: the line and its newline. */
+TEST(the_ledger_counts_todays_bytes_and_keeps_each_models_last_save_across_a_restart) {
+    /* (local) The write bound reads today's bytes by source and the time of the model's last
+     * save; both come back from the file after a restart. */
+    namespace dw = rad::disk_writes;
+    dw::reset_for_test();
+    const std::string path = (std::filesystem::temp_directory_path() / "dw_saves_test.json").string();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    dw::init(path);
+    CHECK_EQ(dw::bytes_today("kvsnap:m"), 0ll);
+    CHECK_EQ(dw::seconds_since_save("m"), -1ll);
+    dw::add("kvsnap:m", 1000);
+    dw::add("kvsnap:m", 24);
+    dw::add("kvsnap:other", 7);
+    dw::note_save("m");
+    CHECK_EQ(dw::bytes_today("kvsnap:m"), 1024ll);
+    CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
+    REQUIRE(dw::flush());
+    dw::reset_for_test();
+    CHECK_EQ(dw::seconds_since_save("m"), -1ll);
+    dw::init(path);
+    CHECK_EQ(dw::bytes_today("kvsnap:m"), 1024ll);
+    CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
+    CHECK_EQ(dw::seconds_since_save("other"), -1ll);
+    dw::reset_for_test();
+    std::filesystem::remove(path, ec);
+}
+
 TEST(the_ledger_turns_file_reuse_into_saved_prefill_time_with_the_fitted_curve) {
     /* (local) Requests whose prefill follows T(n) = 0.5 n + 1e-6 n^2 ms: the fit recovers the
      * curve, and the tokens the file gave back become a*tokens + b*pos2 milliseconds. */

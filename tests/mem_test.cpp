@@ -11216,6 +11216,33 @@ TEST(kvsnap_tips_keeps_the_deepest_checkpoint_on_each_chain) {
     }
 }
 
+/* (local) The write bound: the budget stops every save, the interval only an unload's. */
+TEST(kvsnap_save_gate_skips_unload_saves_inside_the_interval_and_every_save_past_the_budget) {
+    KvSnapGate g;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* both off */
+    g.min_interval_s = 900;
+    g.final_stop = false;
+    g.since_last_s = -1;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* no save known yet */
+    g.since_last_s = 899;
+    CHECK_EQ(kvsnap_save_gate(g), std::string("interval"));         /* an unload, too soon */
+    g.since_last_s = 900;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));
+    g.since_last_s = 10;
+    g.final_stop = true;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* a shutdown always saves */
+    g.budget_bytes = 200ll << 30;
+    g.written_today = (200ll << 30) - 1;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* under: one more save */
+    g.written_today = 200ll << 30;
+    CHECK_EQ(kvsnap_save_gate(g), std::string("budget"));           /* even a shutdown */
+    g.final_stop = false;
+    g.since_last_s = 5000;
+    CHECK_EQ(kvsnap_save_gate(g), std::string("budget"));
+    g.budget_bytes = 0;
+    CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* no cap */
+}
+
 /* (local) --prefix-cache-file-compact: the same rewrites that compact the file at 150 % stay
  * deltas at 1000 %. */
 TEST(kvsnap_compact_pct_moves_the_rewrite_limit) {

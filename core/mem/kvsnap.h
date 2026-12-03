@@ -125,6 +125,21 @@ void kvsnap_hash_v040_layout(uint64_t* fp,
                              const std::string& state_cache_dtype,
                              const std::vector<KVGroupPlan>& plans);
 
+/* (local) The write bound for --prefix-cache-file. A save is skipped when the model's saves wrote
+ * `budget_bytes` or more today (any stop), or when a stop that is not final (a fleet unload or
+ * swap) comes less than `min_interval_s` after the model's last save. A skipped save leaves the
+ * file at its older generation, which the next load restores. With both on, one day writes at
+ * most budget + one save, and unload saves come at most once per interval. */
+struct KvSnapGate {
+    bool    final_stop = true;      /* a shutdown, not an unload */
+    int64_t since_last_s = -1;      /* seconds since the model's last save; -1 none known */
+    int64_t min_interval_s = 0;     /* 0: no interval */
+    int64_t written_today = 0;      /* bytes the model's saves wrote today */
+    int64_t budget_bytes = 0;       /* 0: no budget */
+};
+/* "" to save; otherwise "budget" or "interval". */
+std::string kvsnap_save_gate(const KvSnapGate& g);
+
 /* Atomically save live host entries, valid checkpoints, and sessions to `path`.
  * If 0 entries and 0 checkpoints remain, removes any stale `path` and returns RAD_OK.
  * (local) Writes format v2. With a valid `state` that matches the file, a delta save writes only

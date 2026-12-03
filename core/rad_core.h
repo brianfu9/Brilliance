@@ -1359,10 +1359,11 @@ struct Config {
     int64_t prefix_cache_file_compact_pct = 150;
     /* (local) The write bound (kvsnap_save_gate): an unload save within this many seconds of the
      * model's last save is skipped, and the file keeps its older generation; a shutdown always
-     * saves (--prefix-cache-file-min-interval). 0 saves on every unload. */
-    int64_t prefix_cache_file_min_interval_s = 900;
-    /* (local) No save once the file's model wrote this many GiB today (local date, the write
-     * ledger); a day writes at most this plus one save (--prefix-cache-file-budget). 0 is no cap. */
+     * saves (--prefix-cache-file-min-interval). 0 (default) saves on every unload. */
+    int64_t prefix_cache_file_min_interval_s = 0;
+    /* (local) No save once the model's saves wrote this many GiB in the last 24 hours (the write
+     * ledger); any 24 hours write at most this plus one save (--prefix-cache-file-budget). 0 is
+     * no cap. */
     int64_t prefix_cache_file_budget_gib = 200;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one

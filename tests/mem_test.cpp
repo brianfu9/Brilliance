@@ -11232,9 +11232,9 @@ TEST(kvsnap_save_gate_skips_unload_saves_inside_the_interval_and_every_save_past
     g.final_stop = true;
     CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* a shutdown always saves */
     g.budget_bytes = 200ll << 30;
-    g.written_today = (200ll << 30) - 1;
+    g.written_24h = (200ll << 30) - 1;
     CHECK_EQ(kvsnap_save_gate(g), std::string(""));                 /* under: one more save */
-    g.written_today = 200ll << 30;
+    g.written_24h = 200ll << 30;
     CHECK_EQ(kvsnap_save_gate(g), std::string("budget"));           /* even a shutdown */
     g.final_stop = false;
     g.since_last_s = 5000;

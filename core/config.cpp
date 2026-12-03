@@ -964,17 +964,17 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int_s("--prefix-cache-file-min-interval", "S",
                 "skip a --prefix-cache-file save on a model unload that comes\n"
                 "                                    within S seconds of the model's last save; the file keeps\n"
-                "                                    its older generation. A shutdown always saves (default 900;\n"
-                "                                    0 saves on every unload) (local)",
-                &Config::prefix_cache_file_min_interval_s, 0, 86400, "0 (every unload)"),
+                "                                    its older generation. A shutdown always saves (default 0:\n"
+                "                                    every unload saves) (local)",
+                &Config::prefix_cache_file_min_interval_s, 0, 86400, "0 (every unload saves)"),
         opt_int("--prefix-cache-file-budget", "GIB",
                 "write no --prefix-cache-file save once the model's saves\n"
-                "                                    wrote GIB today (local date); a day writes at most GIB plus\n"
-                "                                    one save (default 200; 0 is no cap) (local)",
+                "                                    wrote GIB in the last 24 hours; any 24 hours write at most\n"
+                "                                    GIB plus one save (default 200; 0 is no cap) (local)",
                 &Config::prefix_cache_file_budget_gib, 0, 100000,
                 [](const Config& c) {
                     return c.prefix_cache_file_budget_gib
-                        ? num_s(c.prefix_cache_file_budget_gib) + " GiB/day"
+                        ? num_s(c.prefix_cache_file_budget_gib) + " GiB/24 h"
                         : std::string("0 (no cap)");
                 }),
         opt_str("--prefill-model", "NAME",

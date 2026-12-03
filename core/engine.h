@@ -104,7 +104,10 @@ public:
     }
     /* Ends serve() behind a front: the model stops taking requests, its in-flight responses are
      * waited for, and serve() returns. Safe from any thread. */
-    void request_stop(int64_t drain_ms = 600000) {
+    /* (local) `final`: a shutdown, not an unload or swap; --prefix-cache-file-min-interval skips
+     * only a save on a stop that is not final. */
+    void request_stop(int64_t drain_ms = 600000, bool final = true) {
+        stop_final_.store(final, std::memory_order_relaxed);
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
         stop_requested_.store(true, std::memory_order_release);
     }
@@ -608,6 +611,7 @@ private:
     std::atomic<bool>             stop_requested_{false};
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
+    std::atomic<bool>             stop_final_{true};   /* (local) request_stop(final) */
     VramBroker*                   broker_ = nullptr;
     std::unique_lock<std::mutex>* bringup_lk_ = nullptr;   /* start()'s, while it runs */
     const int                     owner_;

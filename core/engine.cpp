@@ -3272,6 +3272,18 @@ void Engine::load_prefix_cache() {
 
     RAD_INFO("kv snap: persistence enabled at %s (stores unencrypted KV/token data on local disk; "
              "written only on clean unload/shutdown)", cfg_.prefix_cache_file.c_str());
+    /* (local) The maximum write pressure, as the write bound fixes it: one save writes at most the
+     * host tier plus its checkpoints, and a day at most the budget plus one save. */
+    {
+        const int64_t one = cfg_.prefix_cache_mib << 20;
+        const std::string per_day = cfg_.prefix_cache_file_budget_gib > 0
+            ? humanb((cfg_.prefix_cache_file_budget_gib << 30) + one) + "/day (budget + one save)"
+            : std::string("no daily cap");
+        RAD_INFO("kv snap: write bound: one save <= %s (host tier) plus checkpoints; unload saves "
+                 "at most every %lld s, shutdown saves always; at most %s",
+                 humanb(one).c_str(), (long long)cfg_.prefix_cache_file_min_interval_s,
+                 per_day.c_str());
+    }
     KvSnapResult res{};
     const int rc = kvsnap_load(cfg_.prefix_cache_file, kvsnap_meta_, &lead.prefix, &lead.tiers,
                                ck_store_.enabled() ? &ck_store_ : nullptr, &res, &snap_state_);
@@ -3316,6 +3328,32 @@ void Engine::save_prefix_cache() {
         lead.prefix.sessions_tracked() == snap_sessions_ && admitted == 0) {
         RAD_INFO("kv snap: no request since the restore; kept %s as it is", cfg_.prefix_cache_file.c_str());
         return;
+    }
+    /* (local) The write bound (kvsnap_save_gate): the day's budget, and the interval between
+     * unload saves. A skip keeps the older generation on disk for the next load. */
+    {
+        const std::string src = "kvsnap:" + cfg_.served_model_name;
+        KvSnapGate g;
+        g.final_stop     = stop_final_.load(std::memory_order_relaxed);
+        g.since_last_s   = disk_writes::seconds_since_save(cfg_.served_model_name);
+        g.min_interval_s = cfg_.prefix_cache_file_min_interval_s;
+        g.written_today  = disk_writes::bytes_today(src);
+        g.budget_bytes   = cfg_.prefix_cache_file_budget_gib << 30;
+        const std::string why = kvsnap_save_gate(g);
+        if (why == "budget") {
+            RAD_WARN("kv snap: save skipped: this model's saves wrote %s today, at or past "
+                     "--prefix-cache-file-budget %lld GiB; %s keeps its older generation",
+                     humanb(g.written_today).c_str(), (long long)cfg_.prefix_cache_file_budget_gib,
+                     cfg_.prefix_cache_file.c_str());
+            return;
+        }
+        if (why == "interval") {
+            RAD_INFO("kv snap: save skipped on unload: the last save was %lld s ago, under "
+                     "--prefix-cache-file-min-interval %lld s; %s keeps its older generation",
+                     (long long)g.since_last_s, (long long)g.min_interval_s,
+                     cfg_.prefix_cache_file.c_str());
+            return;
+        }
     }
     RAD_INFO("kv snap: saving (restored=%d, blocks %lld now / %lld at restore, sessions %lld / %lld, "
              "%lld request(s) admitted)", (int)snap_restored_, (long long)lead.prefix.size(),
@@ -3366,6 +3404,7 @@ void Engine::save_prefix_cache() {
         snap_saves_.fetch_add(1, std::memory_order_relaxed);
         /* (local) The fleet's write ledger, by model: survives a rewrite of the file. */
         disk_writes::add("kvsnap:" + cfg_.served_model_name, res.bytes_written);
+        disk_writes::note_save(cfg_.served_model_name);
         if (snap_tally_since_.empty()) {
             const std::time_t tt = std::time(nullptr);
             std::tm tm{};

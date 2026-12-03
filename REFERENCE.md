@@ -371,6 +371,8 @@ on Windows.
 | `prefix-cache-file` | a model (or `defaults:`) | save live host KV blocks and linear-state checkpoints to PATH on clean unload/shutdown and restore them on next load (local) | off | path | operator | `core/config.cpp:208` |
 | `prefix-cache-file-checkpoints` | a model (or `defaults:`) | which checkpoints `prefix-cache-file` keeps: all, or tips (the deepest on each saved conversation chain; memory keeps every one) (local) | all | all \| tips | operator | `core/config.cpp:210` |
 | `prefix-cache-file-compact` | a model (or `defaults:`) | `prefix-cache-file` rewrites the whole file when it passes this percent of the live bytes (local) | 150 | 110 to 1000 | operator | `core/config.cpp:214` |
+| `prefix-cache-file-min-interval` | a model (or `defaults:`) | skip the `prefix-cache-file` save on a model unload within this many seconds of the model's last save; a shutdown always saves (local) | 900 | 0 to 86400 (0 saves on every unload) | operator | `core/config.cpp:218` |
+| `prefix-cache-file-budget` | a model (or `defaults:`) | no `prefix-cache-file` save once the model's saves wrote this many GiB today; a day writes at most this plus one save (local) | 200 | 0 to 100000 (0 is no cap) | operator | `core/config.cpp:222` |
 
 ### Speculative decoding (drafting)
 

@@ -26,6 +26,7 @@ struct Ledger {
     std::map<std::string, std::map<std::string, int64_t>> days;   /* local date -> source -> bytes */
     std::map<std::string, std::map<std::string, Reuse>> reuse;    /* local date -> model -> reuse */
     std::map<std::string, Cost> cost;                             /* model -> prefill cost curve */
+    std::map<std::string, int64_t> last_save;                     /* model -> unix time of its last save */
     std::string path;
     bool dirty = false;
 };
@@ -144,11 +145,38 @@ void fit_prefill_cost(const std::string& model, const std::vector<PrefillSample>
     l.dirty = true;
 }
 
+int64_t bytes_today(const std::string& source) {
+    Ledger& l = ledger();
+    const std::string d = today();
+    std::lock_guard<std::mutex> lk(l.mu);
+    auto it = l.days.find(d);
+    if (it == l.days.end()) return 0;
+    auto s = it->second.find(source);
+    return s == it->second.end() ? 0 : s->second;
+}
+
+void note_save(const std::string& model) {
+    if (model.empty()) return;
+    Ledger& l = ledger();
+    std::lock_guard<std::mutex> lk(l.mu);
+    l.last_save[model] = (int64_t)std::time(nullptr);
+    l.dirty = true;
+}
+
+int64_t seconds_since_save(const std::string& model) {
+    Ledger& l = ledger();
+    std::lock_guard<std::mutex> lk(l.mu);
+    auto it = l.last_save.find(model);
+    if (it == l.last_save.end()) return -1;
+    return std::max<int64_t>((int64_t)std::time(nullptr) - it->second, 0);
+}
+
 void init(const std::string& path) {
     Ledger& l = ledger();
     std::map<std::string, std::map<std::string, int64_t>> read;
     std::map<std::string, std::map<std::string, Reuse>> read_reuse;
     std::map<std::string, Cost> read_cost;
+    std::map<std::string, int64_t> read_saves;
     {
         std::ifstream in(path, std::ios::binary);
         if (in) {
@@ -176,6 +204,9 @@ void init(const std::string& path) {
                     k.fitted = c.contains("fitted") && c["fitted"].is_string() ? c["fitted"].get<std::string>() : "";
                     read_cost[m] = k;
                 }
+            if (j.is_object() && j.contains("saves") && j["saves"].is_object())
+                for (const auto& [m, t] : j["saves"].items())
+                    if (t.is_number()) read_saves[m] = t.get<int64_t>();
         }
     }
     std::lock_guard<std::mutex> lk(l.mu);
@@ -188,9 +219,11 @@ void init(const std::string& path) {
             read_reuse[day][m].pos2 += r.pos2;
         }
     for (const auto& [m, c] : l.cost) read_cost[m] = c;   /* a fit made before init is newer */
+    for (const auto& [m, t] : l.last_save) read_saves[m] = std::max(read_saves[m], t);
     l.days = std::move(read);
     l.reuse = std::move(read_reuse);
     l.cost = std::move(read_cost);
+    l.last_save = std::move(read_saves);
     l.path = path;
     trim_locked(l);
 }
@@ -216,8 +249,10 @@ bool flush() {
         Json cost = Json::object();
         for (const auto& [model, c] : l.cost)
             cost[model] = { { "a_ms", c.a }, { "b_ms", c.b }, { "samples", c.samples }, { "fitted", c.fitted } };
+        Json saves = Json::object();
+        for (const auto& [model, t] : l.last_save) saves[model] = t;
         text = Json{ { "version", 1 }, { "days", std::move(days) }, { "reuse", std::move(reuse) },
-                     { "cost", std::move(cost) } }.dump(1);
+                     { "cost", std::move(cost) }, { "saves", std::move(saves) } }.dump(1);
         path = l.path;
         l.dirty = false;
     }
@@ -284,6 +319,7 @@ void reset_for_test() {
     l.days.clear();
     l.reuse.clear();
     l.cost.clear();
+    l.last_save.clear();
     l.path.clear();
     l.dirty = false;
 }

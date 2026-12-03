@@ -690,6 +690,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-file", { "qwen27b.kvsnap" } },
         { "--prefix-cache-file-checkpoints", { "tips" } }, { "--prefix-cache-file-compact", { "200" } },
+        { "--prefix-cache-file-min-interval", { "600" } }, { "--prefix-cache-file-budget", { "100" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },

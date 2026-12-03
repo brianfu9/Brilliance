@@ -51,6 +51,16 @@ void fit_prefill_cost(const std::string& model, const std::vector<PrefillSample>
  * absent for a model with no cost curve yet. */
 Json report(int max_days = 90);
 
+/* (local) Bytes `source` wrote today (local date). */
+int64_t bytes_today(const std::string& source);
+
+/* (local) The prefix-cache file of `model` saved now; kept in the file, so the time survives an
+ * unload and a restart. */
+void note_save(const std::string& model);
+
+/* (local) Seconds since note_save(model), or -1 when none is known. */
+int64_t seconds_since_save(const std::string& model);
+
 /* Tests: forget everything, and stop keeping a file. */
 void reset_for_test();
 

@@ -215,6 +215,13 @@ static const Flag g_flags[] = {
     "                                    would make it larger than PCT percent of its live bytes\n"
     "                                    (default 150, 110..1000). Higher: fewer full rewrites,\n"
     "                                    more dead space on the drive (local)" },
+    { "--prefix-cache-file-min-interval", "S", "skip a --prefix-cache-file save on a model unload that comes\n"
+    "                                    within S seconds of the model's last save; the file keeps\n"
+    "                                    its older generation. A shutdown always saves (default 900;\n"
+    "                                    0 saves on every unload) (local)" },
+    { "--prefix-cache-file-budget", "GIB", "write no --prefix-cache-file save once the model's saves\n"
+    "                                    wrote GIB today (local date); a day writes at most GIB plus\n"
+    "                                    one save (default 200; 0 is no cap) (local)" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -1010,6 +1017,12 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--prefix-cache-file-compact")) {
             if (!num(110, 1000, &c->prefix_cache_file_compact_pct)) return RAD_E_INVAL;
+        }
+        else if (S("--prefix-cache-file-min-interval")) {
+            if (!num(0, 86400, &c->prefix_cache_file_min_interval_s)) return RAD_E_INVAL;
+        }
+        else if (S("--prefix-cache-file-budget")) {
+            if (!num(0, 100000, &c->prefix_cache_file_budget_gib)) return RAD_E_INVAL;
         }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2062,6 +2075,12 @@ const ShowRow kShow[] = {
           return std::string(c.prefix_cache_file_tips ? "tips" : "all"); } },
     { "--prefix-cache-file-compact", [](const Config& c) {
           return num(c.prefix_cache_file_compact_pct) + " %"; } },
+    { "--prefix-cache-file-min-interval", [](const Config& c) {
+          return c.prefix_cache_file_min_interval_s ? num(c.prefix_cache_file_min_interval_s) + " s"
+                                                    : std::string("0 (every unload)"); } },
+    { "--prefix-cache-file-budget", [](const Config& c) {
+          return c.prefix_cache_file_budget_gib ? num(c.prefix_cache_file_budget_gib) + " GiB/day"
+                                                : std::string("0 (no cap)"); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

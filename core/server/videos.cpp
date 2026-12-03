@@ -23,7 +23,8 @@
  * A model with the audio VAE's encoder also takes a song guide (ComfyUI's MiniMaxH3AddGuide): a
  * file part `guide_audio` pinned as the soundtrack from frame `guide_frame` on (0 by default,
  * negative from the end) and cut where the video ends, with any task. It is not named in the
- * prompt. Keyframes and reference media still exclude each other.
+ * prompt. Keyframes may combine with reference media under task ref2va (keyframes number after
+ * reference images).
  * A model with a length head (LTX-2.5's duration head) chooses the length of a request that names
  * none, or says `"seconds": "auto"`; the video object reports it once chosen. A model with more
  * than one decoder takes `decoder`, one of their names (LTX-2.5: `vae`, the default, or

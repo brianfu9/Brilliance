@@ -2,6 +2,7 @@
 #define RAD_ARCH_NO_EXPORTS 1
 #include "arch_fakes.h"
 #include "../arch/minimaxh3/minimaxh3.cpp"
+#include "../arch/minimaxh3/rad_h3_latent_io.cpp"
 #include "../arch/minimaxh3/rad_ref2va_pack.cpp"
 #include "../arch/minimaxh3/rad_vae_geom.cpp"
 
@@ -632,4 +633,152 @@ TEST(h3_env_overrides_cap_the_area_and_the_lanes) {
     env_set(lanes_env, "0");
     CHECK_EQ(h3_max_lanes(), kMaxLanes);
 }
+
+/* The Geiru carry's passes lint cleanly on a 2-layer dense and a 50-layer gated sparse DiT: VLOAD,
+ * a first and a last step (with the per-step modulation table and the held rows re-imposed), and
+ * VSAVE. The table is 16 cells (about 49 MiB on H3), the carry the held window alone, and no
+ * keystone attention op is declared or issued. */
+TEST(h3_geiru_vload_vstep_and_vsave_lint_cleanly) {
+    using namespace minimaxh3;
+    for (bool vsa_gated_50 : { false, true }) {
+        auto meta = h3_fixture();
+        meta.set("transformer.num_layers", vsa_gated_50 ? "50" : "2")
+            .set("fastvideo_inference.attention_backend", "VIDEO_SPARSE_ATTN_H3")
+            .set("fastvideo_inference.vsa_sparsity", "0.9")
+            .set("fastvideo_inference.vsa_tile_size", "64")
+            .set("fastvideo_inference.vsa_gate_compress", vsa_gated_50 ? "1" : "0")
+            .set("fastvideo_inference.vsa_dense_prefix_layers", "0")
+            .set("fastvideo_inference.vsa_min_tokens", "0");
+        if (vsa_gated_50) meta.set("transformer.adaln_curve_grid", "128");
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const Model& md = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(recorded_video.max_geiru_cells, 16);
+        CHECK(recorded_video.latent_out != RAD_NULL_HANDLE);
+        const auto* gmod = named_buffer(builder, "dit.gmod");
+        REQUIRE(gmod);
+        CHECK_EQ(gmod->d.shape[0], (int64_t)(vsa_gated_50 ? 50 : 2) * 16);
+        const auto* vclean = named_buffer(builder, "lane.vclean");
+        REQUIRE(vclean);
+        CHECK_EQ(vclean->d.shape[0], md.lanes * 17 * md.max_ppf);
+        CHECK(named_buffer(builder, "dit.lse") == nullptr);
+        for (const auto& op : builder.ops) CHECK(op.op != "attn_keystone_blend");
+
+        const int32_t lat_frames = 8, lat_h = 8, lat_w = 8, n_audio = 40, n_text = 16;
+        const int32_t ppf = (lat_h / kPatch) * (lat_w / kPatch);
+        const int64_t vrows = (int64_t)lat_frames * ppf, arows = kAudioCh * n_audio;
+        const int64_t rows = n_text + arows + vrows;
+        const int32_t vstart = n_text + (int32_t)arows;
+        std::vector<int32_t> seg_cu = { 0, n_text, vstart, (int32_t)rows };
+        std::vector<int32_t> lat_cu = { 0, (int32_t)vrows, 0, (int32_t)arows };
+        std::vector<int32_t> geom_d(RAD_VGEOM_N, 0), one = { 0, 1 }, cu = { 0, (int32_t)rows };
+        geom_d[RAD_VGEOM_LAT_FRAMES] = lat_frames;
+        geom_d[RAD_VGEOM_LAT_H] = lat_h;
+        geom_d[RAD_VGEOM_LAT_W] = lat_w;
+        geom_d[RAD_VGEOM_N_TEXT] = n_text;
+        geom_d[RAD_VGEOM_N_AUDIO] = n_audio;
+        geom_d[RAD_VGEOM_FIRST_CU + 1] = ppf;
+        std::vector<float> sched(16, 0.5f), pos(3 * (size_t)rows, 0.f);
+        sched[2] = 0.25f; sched[5] = 0.25f;
+        std::vector<uint32_t> seed = { 1, 0, 2, 0 };
+        /* Held: latents 0..2 (latent 0 the keystone, 2 at context noise 0.4), audio steps 0..9. */
+        std::vector<uint16_t> prev_v((size_t)(3 * ppf * kPatchVals), 0x3c00u);
+        std::vector<uint16_t> prev_a((size_t)(2 * 10 * kAudioC), 0x3c00u);
+        std::vector<uint16_t> key_v((size_t)(ppf * kPatchVals), 0x3c00u);
+        std::vector<float> vmask(lat_frames, 1.0f), amask(n_audio, 1.0f);
+        vmask[0] = 0.0f; vmask[1] = 0.0f; vmask[2] = 0.4f;
+        for (int t = 0; t < 10; ++t) amask[t] = t < 8 ? 0.0f : 2.0f / 3.0f;
+        std::vector<int32_t> base_bound = { 0, n_text, vstart, (int32_t)rows };
+        std::vector<int32_t> base_col = { 0, 1, 2 };
+        rad_h3::H3GeiruModLayout mlay;
+        REQUIRE(rad_h3::build_geiru_mod_layout(
+            base_bound.data(), 3, base_col.data(), 3, n_text, n_audio, vstart, lat_frames, ppf,
+            vmask.data(), amask.data(), sched[1], sched[4], rad_h3::kGeiruVideoPin,
+            rad_h3::kGeiruAudioPin, kMaxGeiruCells, 256, &mlay));
+        std::vector<int32_t> mod_buf = mlay.bound;
+        mod_buf.insert(mod_buf.end(), mlay.col.begin(), mlay.col.end());
+
+        RadVideoGenBatch vb{};
+        vb.lane = 0;
+        vb.geom = { n_text, 17, lat_frames, lat_h, lat_w, n_audio };
+        vb.geom_d = geom_d.data(); vb.lane_d = one.data(); vb.first_d = one.data() + 1;
+        vb.seg_cu = seg_cu.data(); vb.lat_cu = lat_cu.data();
+        vb.mod_cu = mod_buf.data();
+        vb.sched = sched.data(); vb.pos = pos.data(); vb.seed = seed.data();
+        vb.sampler = RAD_SAMPLER_RES_MULTISTEP;
+        vb.n_steps = 2;
+        vb.prev_vlat = prev_v.data();
+        vb.prev_alat = prev_a.data();
+        vb.key_vlat = key_v.data();
+        vb.vmask_d = vmask.data();
+        vb.amask_d = amask.data();
+        vb.geiru_teff_d = mlay.extra_teff.data();
+        vb.geiru_md_d = mlay.extra_md.data();
+        vb.v_hold_latents = 3;
+        vb.v_dst0 = 0;
+        vb.a_hold_steps = 10;
+        vb.a_dst0 = 0;
+        vb.geiru_flags = 1 | 2 | 8 | 16 | 64;
+        vb.keystone_dst_idx = 0;
+        vb.geiru_n_extra = (int32_t)mlay.extra_teff.size();
+        vb.geiru_n_extra_a = mlay.n_extra_a;
+        vb.geiru_n_mod_segs = (int32_t)mlay.col.size();
+
+        auto run_pass = [&](uint32_t kind, int32_t step_idx) -> DitStep {
+            vb.step = step_idx;
+            RadBatch batch{};
+            batch.gen = kind;
+            batch.n_tok = (kind == RAD_GEN_PASS_VSTEP) ? rows : 0;
+            batch.n_seq = 1;
+            batch.cu_seqlens = cu.data();
+            batch.vgen_b = &vb;
+            RadCtx run{};
+            run.b = &builder;
+            run.batch = &batch;
+            minimaxh3::step(&run, &batch);
+            DitStep out;
+            out.failure = run.step_fail;
+            for (const auto& issue : run.issues) out.ops.push_back(builder.op_of(issue.op)->op);
+            if (out.failure.empty()) out.lint = report_lint(lint_step(builder, { &run }));
+            return out;
+        };
+
+        const DitStep s_vload = run_pass(RAD_GEN_PASS_VLOAD, 0);
+        CHECK(s_vload.failure.empty());
+        CHECK_EQ(s_vload.lint, (size_t)0);
+        /* The held video, both audio channels, the keystone: four loads, one copy aside. */
+        CHECK_EQ(count_op(s_vload, "cast"), 4);
+        CHECK_EQ(count_op(s_vload, "flow_mask_reimpose"), 1);
+
+        const DitStep s_step0 = run_pass(RAD_GEN_PASS_VSTEP, 0);
+        CHECK(s_step0.failure.empty());
+        CHECK_EQ(s_step0.lint, (size_t)0);
+        /* eps kept and the rows at sigma 0 (2 + 2), re-imposed after the step (2). */
+        CHECK_EQ(count_op(s_step0, "flow_mask_reimpose"), 6);
+        CHECK_EQ(count_op(s_step0, "attn_keystone_blend"), 0);
+
+        const DitStep s_step1 = run_pass(RAD_GEN_PASS_VSTEP, 1);
+        CHECK(s_step1.failure.empty());
+        CHECK_EQ(s_step1.lint, (size_t)0);
+        /* The last step: re-imposed (2), then the keystone's held latent put back (2). */
+        CHECK_EQ(count_op(s_step1, "flow_mask_reimpose"), 4);
+
+        const DitStep s_vsave = run_pass(RAD_GEN_PASS_VSAVE, 2);
+        CHECK(s_vsave.failure.empty());
+        CHECK_EQ(s_vsave.lint, (size_t)0);
+
+        /* A window past the carry fails the pass by name instead of writing past it. */
+        vb.v_hold_latents = 3;
+        vb.keystone_dst_idx = 7;   /* window 0..7, 8 latents: fits */
+        CHECK(run_pass(RAD_GEN_PASS_VLOAD, 0).failure.empty());
+        vb.geom.lat_frames = 30;
+        geom_d[RAD_VGEOM_LAT_FRAMES] = 30;
+        vb.keystone_dst_idx = 20;  /* 21 latents */
+        CHECK(!run_pass(RAD_GEN_PASS_VLOAD, 0).failure.empty());
+    }
+}
+
 RAD_TEST_MAIN()

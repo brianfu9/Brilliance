@@ -168,6 +168,7 @@ int         avx_par_force(int threads);
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \
+    X(flow_mask_reimpose)                                                                         \
     X(cond_aug)             X(vtile_plan)           X(vtile_crop)           X(vtile_join)         \
     /* ---- Wan 2.2 TI2V */                                                                       \
     X(flow_unipc_step)      X(timestep_embed_f64)   X(wan_vae_frame_cu)     X(wan_vae_history)    \

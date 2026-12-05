@@ -672,6 +672,8 @@ SIMPLE("avx_flow_x0_step", "flow_x0_step", "elem", "a sampler step toward the cl
        DT_FLOAT, L(flow_x0_step)),
 SIMPLE("avx_flow_res_multistep", "flow_res_multistep", "elem",
        "a second-order sampler step on the clean estimate", DT_FLOAT, L(flow_res_multistep)),
+SIMPLE("avx_flow_mask_reimpose", "flow_mask_reimpose", "elem",
+       "masked flow re-imposition and clean restore", DT_FLOAT, L(flow_mask_reimpose)),
 SIMPLE("avx_patch_unfold", "patch_unfold", "elem", "patch rows to denormalised voxel rows",
        DT_FLOAT, L(patch_unfold)),
 SIMPLE("avx_vtile_gather", "vtile_gather", "elem", "a video decoder's tiles out of the latent",

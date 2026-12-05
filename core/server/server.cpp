@@ -84,6 +84,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
         std::filesystem::create_directories(opt_.media_out, ec);
         std::filesystem::create_directories(opt_.media_out + "/images", ec);
         std::filesystem::create_directories(opt_.media_out + "/videos", ec);
+        std::filesystem::create_directories(opt_.media_out + "/latents", ec);
         if (ec) {
             RAD_WARN("media out: %s: %s; persistence is off", opt_.media_out.c_str(),
                      ec.message().c_str());
@@ -247,6 +248,8 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_video_delete(q); });
     router_.get ("/v1/videos/:id/content",
                  [this](const HttpRequest& q) { return handle_video_content(q); });
+    router_.get ("/v1/videos/:id/latent",
+                 [this](const HttpRequest& q) { return handle_video_latent(q); });
     /* Hunyuan3D-2's API server: a shape from a picture. */
     router_.post("/generate",        [this](const HttpRequest& q) { return run_job(q, &Server::handle_shape_generate); });
     router_.post("/send",            [this](const HttpRequest& q) { return handle_shape_send(q); });

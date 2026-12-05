@@ -1578,6 +1578,9 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
 enum { RAD_GEN_PASS_VCOND = 8, RAD_GEN_PASS_VSTEP = 9, RAD_GEN_PASS_ADECODE = 10,
        RAD_GEN_PASS_VDECODE = 11, RAD_GEN_PASS_VUPSCALE = 12,
        RAD_GEN_PASS_VENCODE = 13, RAD_GEN_PASS_AENCODE = 14 };
+/* The Geiru carry's passes (RadVideoGenDecl::latent_out): VLOAD loads the held latents into the
+ * lane before the first step, VSAVE writes the denoised latents to latent_out after the last. */
+enum { RAD_GEN_PASS_VLOAD = 19, RAD_GEN_PASS_VSAVE = 20 };
 
 enum { RAD_VIDEO_SCHEDULE_UNIPC = 2 };
 enum { RAD_VIDEO_GUIDANCE_FULL = 1, RAD_VIDEO_GUIDANCE_CFG = 2 };
@@ -1718,6 +1721,14 @@ typedef struct RadVideoGenDecl {
     /* The distinct modulations a step's groups may read (rad_arch_video_pack's `mod`, the highest
      * cell + 1); a request needing more is refused at submit. 0: no limit. */
     int32_t       max_mod_cells;
+    /* ---- appended for the Geiru carry (RAD_GEN_PASS_VLOAD / VSAVE) */
+    /* VSAVE's output: a persistent RAD_BF16 buffer of at least max video rows * 96 + 2 * max
+     * soundtrack steps * 32 elements, the .h3lat payload (video [latents, ppf, 96], then the
+     * soundtrack [2, steps, 32]). RAD_NULL_HANDLE: the model neither saves nor carries latents. */
+    rad_buf       latent_out;
+    /* The modulation cells a Geiru step's table holds, base and extra (0: 16). A request whose
+     * references and held mask levels need more is refused at submit. */
+    int32_t       max_geiru_cells;
 } RadVideoGenDecl;
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);

@@ -31,6 +31,8 @@ static const char* pass_name(int gen) {
     case RAD_GEN_PASS_VUPSCALE: return "vupscale";
     case RAD_GEN_PASS_VENCODE: return "vencode";
     case RAD_GEN_PASS_AENCODE: return "aencode";
+    case RAD_GEN_PASS_VLOAD:   return "vload";
+    case RAD_GEN_PASS_VSAVE:   return "vsave";
     case RAD_GEN_PASS_SCOND:   return "scond";
     case RAD_GEN_PASS_SSTEP:   return "sstep";
     case RAD_GEN_PASS_SLATENT: return "slatent";

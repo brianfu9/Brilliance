@@ -100,6 +100,7 @@
 #include <arch/rad_block_vit.h>
 #include <arch/rad_linear.h>
 
+#include "rad_h3_latent_io.h"
 #include "rad_ref2va_pack.h"
 #include "rad_vae_geom.h"
 
@@ -171,6 +172,13 @@ static const int kSegMod[kSegs] = { 1, 2, 0 };
  * sequence's three, or with references at most the prompt, keyframes or pictures, each video's
  * soundtrack and video, standalone soundtracks and the two latents in their runs. */
 enum { kMaxSegs = 8 };
+/* The per-step modulation table a Geiru step reads (dit.gmod): its base cells (at most kMaxSegs)
+ * and one extra cell a distinct (modality, t_eff) of its held rows, at most 16 in all. One cell of
+ * one step is L * W * Ws bf16, about 3.08 MiB on H3, so the table is about 49 MiB; the masks are
+ * quantized to fit (rad_h3_latent_io.h). */
+enum { kMaxGeiruCells = rad_h3::kGeiruMaxCells };
+static_assert(kMaxGeiruCells >= kMaxSegs + rad_h3::kGeiruVideoLevels + rad_h3::kGeiruAudioLevels,
+              "the Geiru table holds the base cells and every quantized level");
 
 /* ================================================================== geometry, on the host */
 /* diffusers' AutoencoderKLMiniMaxH3._split_tiles in latents: the first latent of each tile across
@@ -396,6 +404,8 @@ struct Model {
     int64_t D = 0, S = kMaxSteps;
     int64_t W = 1, Ws = 0;       /* ranks, and a rank's share of a modality's six vectors */
     int64_t maxV = 0, maxA = 0;  /* a lane's video and soundtrack latent rows */
+    int64_t max_ppf = 0;         /* a latent frame's patch rows at the largest area */
+    int64_t maxH = 0;            /* a lane's held carry rows: kGeiruMaxHeldLatents frames */
     int64_t max_area = kMaxArea;
     int64_t lanes = kMaxLanes;   /* the lanes kept at once (RADIANCE_H3_LANES may lower it) */
     int64_t tiles = 0, tpr = 0;  /* the most tiles a decode carries, and a rank's share of them */
@@ -439,12 +449,28 @@ struct Model {
     rad_buf b_astate = 0;        /* [lanes * maxA, 32] f32 */
     rad_buf b_vx0 = 0;           /* [lanes * maxV, 96] f32: res_multistep's last estimate */
     rad_buf b_ax0 = 0;           /* [lanes * maxA, 32] f32 */
+    /* Geiru carry (rad_h3_latent_io.h): the held window's clean latents and step-0 noise (video:
+     * the window [win_lo, win_lo + win_n) latents of the lane, maxH rows; the soundtrack whole),
+     * the held latent a keystone covers, and the .h3lat payload VSAVE reads back. */
+    rad_buf b_vclean = 0;        /* [lanes * maxH, 96] f32 */
+    rad_buf b_aclean = 0;        /* [lanes * maxA, 32] f32 */
+    rad_buf b_veps = 0;          /* [lanes * maxH, 96] f32 */
+    rad_buf b_aeps = 0;          /* [lanes * maxA, 32] f32 */
+    rad_buf b_key_orig = 0;      /* [lanes * max_ppf, 96] f32 */
+    rad_buf b_latent_out = 0;    /* [maxV * 3 + maxA, 32] bf16 */
     rad_buf b_prev = 0;          /* [lanes * 5 * area, 3] bf16: the decoder's frames across chunks */
 
     /* ---- the DiT */
     rad_op  op_rnd_v = 0, op_rnd_a = 0, op_modg = 0, op_text = 0, op_ain = 0, op_vin = 0;
+    rad_op  op_gmod_copy = 0, op_gmod_scatter = 0, op_gmod_gather = 0, op_gnout_copy = 0;
+    rad_op  op_vload_v = 0, op_vload_a = 0, op_vsave_v = 0, op_vsave_a = 0;
+    rad_op  op_fcopy_v = 0, op_fcopy_a = 0, op_freimpose_v = 0, op_freimpose_a = 0;
+    rad_op  op_frestore_v = 0, op_frestore_a = 0;
     rad_weight w_ain = 0, b_ain = 0, w_vin = 0, b_vin = 0;
     rad_buf b_modg = 0;          /* [W * 150, Ws] bf16: this step's table, every rank's share */
+    rad_buf b_gmod = 0;          /* [W * L * kMaxGeiruCells, Ws] bf16: a Geiru step's table */
+    rad_buf b_gmod_loc = 0;      /* [L * kMaxGeiruCells, Ws] bf16: this rank's share (W > 1) */
+    rad_buf b_gnout = 0;         /* [kMaxGeiruCells, 2D] bf16: a Geiru step's norm_out cells */
     /* Video sparse attention (a checkpoint distilled with it): the dropped share of a video
      * query's video tiles, the most tiles a step has and the most a query keeps, and the per-layer
      * selection and pooled-tile attention, [heads, tiles, k] i32 and [heads, tiles, head_dim]. */
@@ -903,6 +929,24 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                         "%d-column blocks\n", (long long)td, RAD_SCALE_GROUP);
         return RAD_E_INVAL;
     }
+    /* The lane's tables (persist) and Geiru active-step tables (transient). Declaring the copy ops
+     * before op_temb keeps b_gmod_loc and b_gnout live across all timestep temporaries. */
+    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { m.lanes * S, L * kMaxSegs * m.Ws },
+                     RAD_BUF_PERSIST);
+    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { m.lanes * S, kMaxSegs * 2 * D },
+                      RAD_BUF_PERSIST);
+    m.b_gmod = decl_b(b, nm.f("dit.gmod"), RAD_BF16, { (int64_t)g.world * L * kMaxGeiruCells, m.Ws });
+    m.b_gmod_loc = g.world > 1
+        ? decl_b(b, nm.f("dit.gmod_loc"), RAD_BF16, { L * kMaxGeiruCells, m.Ws })
+        : m.b_gmod;
+    m.b_gnout = decl_b(b, nm.f("dit.gnout"), RAD_BF16, { kMaxGeiruCells, 2 * D });
+    m.b_adat = decl_b(b, nm.f("tmb.ada"), RAD_BF16, { S, m.Ws });
+    if (!m.b_ada || !m.b_nout || !m.b_gmod || !m.b_gmod_loc || !m.b_gnout || !m.b_adat)
+        return RAD_E_INVAL;
+    m.op_gmod_copy = cast_op(b, kMaxSegs, m.Ws, "bf16", "bf16", m.b_ada, m.b_gmod_loc);
+    m.op_gnout_copy = cast_op(b, kMaxSegs, 2 * D, "bf16", "bf16", m.b_nout, m.b_gnout);
+    if (!m.op_gmod_copy || !m.op_gnout_copy) return RAD_E_INVAL;
+
     /* Every step's embeddings in four blocks of S: the video's schedule, the soundtrack's, then
      * each again at max(t, pin) for the keyframes and references (`clamp_min`), which a request
      * without them does not read. */
@@ -969,11 +1013,6 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             || !m.op_ts2) return RAD_E_INVAL;
     }
 
-    /* The lane's tables, a cell a modulation group, kMaxSegs of them. */
-    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { m.lanes * S, L * kMaxSegs * m.Ws },
-                     RAD_BUF_PERSIST);
-    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { m.lanes * S, kMaxSegs * 2 * D },
-                      RAD_BUF_PERSIST);
     const int64_t ada_rows = 6 * D;   /* one modality's six vectors */
     m.dit.resize((size_t)L);
     for (int64_t l = 0; l < L; ++l) {
@@ -995,8 +1034,11 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                 B.ada_w[md] = decl_w(b, wn, RAD_BF16, { m.Ws, td }, acc, RAD_SHARD_ROW,
                                      grp_layer(grp));
                 if (!B.ada_w[md]) return RAD_E_INVAL;
-                B.op_ada[md] = gemm_bias_op(b, S, m.Ws, td, B.ada_w[md], B.ada_b[md],
-                                            m.a_temb.x, m.b_ada);
+                B.op_ada[md] = rw(b, RAD_OP(b, "gemm_nt_bias",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", m.Ws),
+                                                       RAD_INT("K", td), RAD_STR("dtype", "bf16")),
+                                            RAD_WEIGHTS(B.ada_w[md], B.ada_b[md])),
+                                  { m.a_temb.x }, { m.b_ada, m.b_adat });
             } else {
                 /* The embedding's codes, from the first projection's encoding: E4M3, or for
                  * rotated int8 projections the int8 pair at their scale group. */
@@ -1029,8 +1071,6 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                 if (m.ada_i8) {
                     /* i8a8h has no biased row and writes whole rows: the GEMM goes to its own
                      * rows, and the bias is added on the way into the table's cell. */
-                    if (!m.b_adat) m.b_adat = decl_b(b, nm.f("tmb.ada"), RAD_BF16, { S, m.Ws });
-                    if (!m.b_adat) return RAD_E_INVAL;
                     B.op_ada[md] = B.ada[md].gemm(b, S, m.Ws, td,
                                                   { m.a_temb.cq(), m.a_temb.cs() }, { m.b_adat });
                     B.op_ada_b[md] = rw(b, RAD_OP(b, "table_add",
@@ -1038,7 +1078,7 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                                              RAD_INT("n", m.Ws), RAD_INT("L", 1),
                                                              RAD_STR("dtype", "bf16")),
                                                   RAD_WEIGHTS(B.ada_b[md])),
-                                        { m.b_adat }, { m.b_ada });
+                                        { m.b_adat }, { m.b_ada, m.b_gmod_loc });
                     if (!B.op_ada_b[md]) return RAD_E_INVAL;
                 } else {
                     B.op_ada[md] = rw(b, RAD_OP(b, "gemm_nt_q_bias",
@@ -1048,7 +1088,7 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                                            RAD_STR("dtype", "fp8a8")),
                                                 RAD_WEIGHTS(B.ada[md].w, B.ada[md].s,
                                                             B.ada_b[md])),
-                                      { m.a_temb.q, m.a_temb.s }, { m.b_ada });
+                                      { m.a_temb.q, m.a_temb.s }, { m.b_ada, m.b_adat });
                 }
             }
             if (!B.op_ada[md]) return RAD_E_INVAL;
@@ -1056,7 +1096,21 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
     m.op_no = dense_bias(b, nm, "dit.nout.lin", "transformer.norm_out.linear", RAD_BF16, "bf16",
                          2 * D, td, S, m.a_temb.x, m.b_nout, &m.w_no, &m.b_no, acc, gx);
-    return m.op_no ? RAD_OK : RAD_E_INVAL;
+    if (!m.op_no) return RAD_E_INVAL;
+    RAD_ARCH_TRY(rad_op_writes(b, m.op_no, &m.b_gnout, 1));
+    m.op_gmod_scatter = cast_op(b, S, m.Ws, "bf16", "bf16", m.b_adat, m.b_gmod_loc);
+    if (!m.op_gmod_scatter) return RAD_E_INVAL;
+    if (g.world > 1) {
+        m.op_gmod_gather = rw(b, RAD_OP(b, "all_gather",
+                                        RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                   RAD_RANGE("numel", 1,
+                                                             L * kMaxGeiruCells * m.Ws),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_NOWEIGHTS),
+                              { m.b_gmod_loc }, { m.b_gmod });
+        if (!m.op_gmod_gather) return RAD_E_INVAL;
+    }
+    return RAD_OK;
 }
 
 /* ================================================================== the DiT */
@@ -1071,11 +1125,57 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int gx = kGrpDit;
     const int64_t La = m.lanes;
 
-    /* ---- the lanes' latents, and the first step's noise */
+    /* ---- the lanes' latents, clean context carry, step-0 noise, and latent readback */
     m.b_vstate = decl_b(b, nm.f("lane.video"), RAD_F32, { La * m.maxV, kPatchVals }, RAD_BUF_PERSIST);
     m.b_astate = decl_b(b, nm.f("lane.audio"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
     m.b_vx0 = decl_b(b, nm.f("lane.video.x0"), RAD_F32, { La * m.maxV, kPatchVals }, RAD_BUF_PERSIST);
     m.b_ax0 = decl_b(b, nm.f("lane.audio.x0"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
+    /* The Geiru carry. The video's clean rows and step-0 noise cover the held window only (at most
+     * kGeiruMaxHeldLatents latents, maxH rows a lane); the soundtrack's are the lane's whole. */
+    const int64_t H = m.maxH;
+    m.b_vclean = decl_b(b, nm.f("lane.vclean"), RAD_F32, { La * H, kPatchVals }, RAD_BUF_PERSIST);
+    m.b_aclean = decl_b(b, nm.f("lane.aclean"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
+    m.b_veps = decl_b(b, nm.f("lane.veps"), RAD_F32, { La * H, kPatchVals }, RAD_BUF_PERSIST);
+    m.b_aeps = decl_b(b, nm.f("lane.aeps"), RAD_F32, { La * m.maxA, kAudioC }, RAD_BUF_PERSIST);
+    m.b_key_orig = decl_b(b, nm.f("lane.key_orig"), RAD_F32, { La * m.max_ppf, kPatchVals },
+                          RAD_BUF_PERSIST);
+    m.b_latent_out = decl_b(b, nm.f("gen.latent"), RAD_BF16,
+                            { m.maxV * ((int64_t)kPatchVals / kAudioC) + m.maxA, kAudioC },
+                            RAD_BUF_PERSIST);
+    if (!m.b_vclean || !m.b_aclean || !m.b_veps || !m.b_aeps || !m.b_key_orig || !m.b_latent_out)
+        return RAD_E_INVAL;
+    /* bf16 latents in (VLOAD), f32 lane rows out to the .h3lat payload (VSAVE). */
+    m.op_vload_v = rw(b, RAD_OP(b, "cast",
+                                RAD_PARAMS(RAD_RANGE("M", 1, H), RAD_INT("n", kPatchVals),
+                                           RAD_STR("from", "bf16"), RAD_STR("to", "f32")),
+                                RAD_NOWEIGHTS),
+                      {}, { m.b_vclean });
+    m.op_vload_a = rw(b, RAD_OP(b, "cast",
+                                RAD_PARAMS(RAD_RANGE("M", 1, m.maxA), RAD_INT("n", kAudioC),
+                                           RAD_STR("from", "bf16"), RAD_STR("to", "f32")),
+                                RAD_NOWEIGHTS),
+                      {}, { m.b_aclean });
+    m.op_vsave_v = cast_op(b, m.maxV, kPatchVals, "f32", "bf16", m.b_vstate, m.b_latent_out);
+    m.op_vsave_a = cast_op(b, m.maxA, kAudioC, "f32", "bf16", m.b_astate, m.b_latent_out);
+    /* flow_mask_reimpose: mode 2 copies rows (x = clean), 0 / 1 re-impose the video's / the
+     * soundtrack's held rows at a sigma, 3 / 4 put their clean rows back. */
+    auto reimpose = [&](int64_t M, int64_t n, int mode, std::initializer_list<rad_buf> rd,
+                        std::initializer_list<rad_buf> wr) {
+        return rw(b, RAD_OP(b, "flow_mask_reimpose",
+                            RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n), RAD_INT("mode", mode),
+                                       RAD_STR("dtype", "f32")),
+                            RAD_NOWEIGHTS),
+                  rd, wr);
+    };
+    m.op_fcopy_v = reimpose(H, kPatchVals, 2, { m.b_vstate, m.b_vclean, m.b_key_orig },
+                            { m.b_veps, m.b_key_orig, m.b_vclean, m.b_vstate });
+    m.op_fcopy_a = reimpose(m.maxA, kAudioC, 2, { m.b_astate }, { m.b_aeps });
+    m.op_freimpose_v = reimpose(H, kPatchVals, 0, { m.b_vclean, m.b_veps, m.b_vstate, m.b_vx0 },
+                                { m.b_vstate, m.b_vx0 });
+    m.op_freimpose_a = reimpose(m.maxA, kAudioC, 1, { m.b_aclean, m.b_aeps, m.b_astate, m.b_ax0 },
+                                { m.b_astate, m.b_ax0 });
+    m.op_frestore_v = reimpose(H, kPatchVals, 3, { m.b_vclean, m.b_vstate }, { m.b_vstate });
+    m.op_frestore_a = reimpose(m.maxA, kAudioC, 4, { m.b_aclean, m.b_astate }, { m.b_astate });
     m.op_rnd_v = rw(b, RAD_OP(b, "randn_lanes",
                               RAD_PARAMS(RAD_RANGE("M", 1, m.maxV), RAD_INT("n", kPatchVals),
                                          RAD_INT("stride", m.maxV), RAD_STR("dtype", "f32")),
@@ -1132,7 +1232,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.op_vin = dense_bias(b, nm, "dit.video_in", "transformer.proj_in", RAD_F32, "f32", D,
                           kPatchVals, m.maxV, m.b_vstate, m.b_h, &m.w_vin, &m.b_vin,
                           RAD_ACCESS_PER_TOKEN, gx);
-    if (!m.op_rnd_v || !m.op_rnd_a || !m.op_modg || !m.op_text || !m.op_ain || !m.op_vin)
+    if (!m.op_rnd_v || !m.op_rnd_a || !m.op_modg || !m.op_text || !m.op_ain || !m.op_vin ||
+        !m.op_vload_v || !m.op_vload_a || !m.op_vsave_v || !m.op_vsave_a || !m.op_fcopy_v ||
+        !m.op_fcopy_a || !m.op_freimpose_v || !m.op_freimpose_a || !m.op_frestore_v ||
+        !m.op_frestore_a)
         return RAD_E_INVAL;
 
     /* ---- the blocks */
@@ -1180,8 +1283,8 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                       RAD_INT("gated", gated ? 1 : 0), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(w));
         if (!op) return op;
-        rad_buf rd[3] = { m.b_modg, m.b_h, m.b_ao };
-        rad_op_reads(b, op, rd, gated ? 3 : 2);
+        rad_buf rd[4] = { m.b_modg, m.b_h, m.b_gmod, m.b_ao };
+        rad_op_reads(b, op, rd, gated ? 4 : 3);
         rad_buf wr[3] = { m.a_hm.cq(), m.a_hm.cs(), m.b_h };
         rad_op_writes(b, op, wr, 3);
         return op;
@@ -1327,9 +1430,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                       RAD_INT("gated", 1), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(m.w_no_n));
         if (!op) return RAD_E_INVAL;
-        rad_buf rd[4] = { m.b_ao, m.b_modg, m.b_nout, m.b_h };
+        rad_buf rd[6] = { m.b_ao, m.b_modg, m.b_nout, m.b_h, m.b_gmod, m.b_gnout };
         rad_buf wr[2] = { m.b_hn, m.b_h };
-        rad_op_reads(b, op, rd, 4);
+        rad_op_reads(b, op, rd, 6);
         rad_op_writes(b, op, wr, 2);
         m.op_nout = op;
     }
@@ -2729,6 +2832,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gr.max_tok = kMaxText;
     m.maxV = max_video_rows(m.max_area);
     m.maxA = kAudioCh * max_audio();
+    m.max_ppf = std::max<int64_t>(1, m.max_area / (kScale * kScale * kPatch * kPatch));
+    m.maxH = (int64_t)rad_h3::kGeiruMaxHeldLatents * m.max_ppf;
     m.tiles = max_tiles(m.max_area);
     m.tpr = (m.tiles + m.W - 1) / m.W;
     m.lanes = h3_max_lanes();   /* read once here; the lanes' buffers and every step use it */
@@ -2831,6 +2936,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.max_lanes = m.lanes;
         d.frames_out = m.b_frames;
         d.audio_out = m.b_audio;
+        d.latent_out = m.b_latent_out;
+        d.max_geiru_cells = kMaxGeiruCells;
         if (m.ups) {
             d.upscale_max = m.ups_max;
             d.upscale_refine = m.rungs.empty() ? kUpsRefineBase : kUpsRefineDistilled;
@@ -2930,6 +3037,113 @@ static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out) {
             out->push_back({ 0, venc_slot_row(RAD_ENC_VIDEO, slot) });
         }
     }
+}
+
+/* The Geiru carry's window over a batch: the held video run and the keystone latent, the
+ * latents [lo, lo + n) of the lane's b_vclean / b_veps rows (rad_h3::geiru_window). */
+struct GeiruWin {
+    int64_t ppf = 0, lo = 0, n = 0;
+    int64_t rows() const { return n * ppf; }
+    int64_t row(int64_t f) const { return (f - lo) * ppf; }   /* frame f's first carry row */
+};
+static bool geiru_win(RadCtx* c, const RadVideoGenBatch* V, const Model& m, GeiruWin* w) {
+    const int64_t F = V->geom.lat_frames;
+    w->ppf = (V->geom.lat_h / kPatch) * (V->geom.lat_w / kPatch);
+    int32_t lo = 0, n = 0;
+    rad_h3::geiru_window((V->geiru_flags & 1) ? V->v_hold_latents : 0, V->v_dst0,
+                         (V->geiru_flags & 8) != 0, V->keystone_dst_idx, &lo, &n);
+    w->lo = lo;
+    w->n = n;
+    if (F <= 0 || w->ppf <= 0 || w->ppf > m.max_ppf || lo < 0 || lo + n > F ||
+        n > rad_h3::kGeiruMaxHeldLatents ||
+        w->rows() > m.maxH || F * w->ppf > m.maxV ||
+        (int64_t)kAudioCh * V->geom.n_audio > m.maxA) {
+        rad_step_fail(c, "minimaxh3: a Geiru pass's latents or held window exceed the model's");
+        return false;
+    }
+    return true;
+}
+
+/* VLOAD: the held context latents (video, and the soundtrack's two channels) and the keystone
+ * latent into the lane's clean carry, before the first step. A held latent the keystone covers is
+ * kept in b_key_orig. */
+static void step_vload(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadVideoGenBatch* V = batch->vgen_b;
+    GeiruWin w;
+    if (!geiru_win(c, V, m, &w)) return;
+    const int64_t lane = V->lane, na = V->geom.n_audio, H = m.maxH;
+    if ((V->geiru_flags & 1) && V->prev_vlat && V->v_hold_latents > 0) {
+        const int64_t vn = (int64_t)V->v_hold_latents * w.ppf;
+        RAD_ISSUE_N(c, m.op_vload_v, vn, praw2(V->prev_vlat, RAD_BF16, vn, kPatchVals),
+                    brow_slice(m.b_vclean, lane * H + w.row(V->v_dst0), vn, kPatchVals));
+    }
+    if ((V->geiru_flags & 2) && V->prev_alat && V->a_hold_steps > 0) {
+        if (V->a_dst0 < 0 || V->a_dst0 + V->a_hold_steps > na) {
+            rad_step_fail(c, "minimaxh3: VLOAD's held soundtrack is past the request's");
+            return;
+        }
+        /* Channel-first: the staging holds [2, a_hold, 32], the lane [2, n_audio, 32]. */
+        const int64_t ah = V->a_hold_steps, ad = V->a_dst0;
+        for (int64_t ch = 0; ch < kAudioCh; ++ch)
+            RAD_ISSUE_N(c, m.op_vload_a, ah,
+                        praw2(V->prev_alat + ch * ah * kAudioC, RAD_BF16, ah, kAudioC),
+                        brow_slice(m.b_aclean, lane * m.maxA + ch * na + ad, ah, kAudioC));
+    }
+    if ((V->geiru_flags & 8) && V->key_vlat) {
+        const int64_t kd = w.row(V->keystone_dst_idx);
+        if (V->geiru_flags & 16)
+            RAD_ISSUE_N(c, m.op_fcopy_v, w.ppf,
+                        brow_slice(m.b_vclean, lane * H + kd, w.ppf, kPatchVals),
+                        brow_slice(m.b_key_orig, lane * m.max_ppf, w.ppf, kPatchVals),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        RAD_ISSUE_N(c, m.op_vload_v, w.ppf, praw2(V->key_vlat, RAD_BF16, w.ppf, kPatchVals),
+                    brow_slice(m.b_vclean, lane * H + kd, w.ppf, kPatchVals));
+    }
+}
+
+/* Puts back what the keystone covered, in the clean carry and in the lane's latent. */
+static void keystone_restore(RadCtx* c, const RadVideoGenBatch* V, const Model& m,
+                             const GeiruWin& w) {
+    if (!(V->geiru_flags & 8) || !(V->geiru_flags & 16)) return;
+    const int64_t lane = V->lane, kd = w.row(V->keystone_dst_idx);
+    const int64_t kv = (int64_t)V->keystone_dst_idx * w.ppf;
+    RAD_ISSUE_N(c, m.op_fcopy_v, w.ppf, brow_slice(m.b_key_orig, lane * m.max_ppf, w.ppf, kPatchVals),
+                brow_slice(m.b_vclean, lane * m.maxH + kd, w.ppf, kPatchVals),
+                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+    RAD_ISSUE_N(c, m.op_fcopy_v, w.ppf, brow_slice(m.b_key_orig, lane * m.max_ppf, w.ppf, kPatchVals),
+                brow_slice(m.b_vstate, lane * m.maxV + kv, w.ppf, kPatchVals),
+                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+}
+
+/* VSAVE: the held rows' clean latents put back (the last step's re-impose at sigma 0 already
+ * did, this makes the file independent of that), then the lane's video and soundtrack as the
+ * .h3lat payload, bf16, into gen.latent for the readback. */
+static void step_vsave(RadCtx* c, const RadBatch* batch, const Model& m) {
+    const RadVideoGenBatch* V = batch->vgen_b;
+    GeiruWin w;
+    if (!geiru_win(c, V, m, &w)) return;
+    const int64_t lane = V->lane, F = V->geom.lat_frames, na = V->geom.n_audio;
+    const int64_t vrows = F * w.ppf, arows = (int64_t)kAudioCh * na;
+    if (w.n > 0 && V->vmask_d) {
+        keystone_restore(c, V, m, w);
+        RAD_ISSUE_N(c, m.op_frestore_v, w.rows(),
+                    brow_slice(m.b_vclean, lane * m.maxH, w.rows(), kPatchVals),
+                    brow_slice(m.b_vstate, lane * m.maxV + w.lo * w.ppf, w.rows(), kPatchVals),
+                    RAD_NONE, praw(V->vmask_d + w.lo, RAD_F32, w.n),
+                    praw(V->geom_d, RAD_I32, RAD_VGEOM_N), RAD_NONE, RAD_NONE);
+    }
+    if ((V->geiru_flags & 2) && V->amask_d && arows > 0)
+        RAD_ISSUE_N(c, m.op_frestore_a, arows,
+                    brow_slice(m.b_aclean, lane * m.maxA, arows, kAudioC),
+                    brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
+                    RAD_NONE, praw(V->amask_d, RAD_F32, na),
+                    praw(V->geom_d, RAD_I32, RAD_VGEOM_N), RAD_NONE, RAD_NONE);
+    uint16_t* dst_v = (uint16_t*)rad_buf_ptr(c, m.b_latent_out);
+    RAD_ISSUE_N(c, m.op_vsave_v, vrows, brow_slice(m.b_vstate, lane * m.maxV, vrows, kPatchVals),
+                RAD_P_T2(dst_v, RAD_BF16, vrows, kPatchVals));
+    if (arows > 0)
+        RAD_ISSUE_N(c, m.op_vsave_a, arows, brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
+                    RAD_P_T2(dst_v + vrows * kPatchVals, RAD_BF16, arows, kAudioC));
 }
 
 /* The conditioning pass: the text encoder, context_embedder and the refiner into the lane's prompt
@@ -3115,22 +3329,153 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
         }
     }
 
+    const bool has_geiru_mod =
+        (V->geiru_n_extra > 0 && V->geiru_teff_d && V->geiru_n_mod_segs > 0);
+    const int64_t ncell_base = ncell;
+    if (has_geiru_mod) {
+        if (V->geiru_n_extra_a < 0 || V->geiru_n_extra_a > V->geiru_n_extra ||
+            ncell_base + V->geiru_n_extra > kMaxGeiruCells) {
+            rad_step_fail(c, "minimaxh3: Geiru modulation layout exceeds kMaxGeiruCells");
+            return;
+        }
+        const int64_t td = m.temb_w, fd = 256;
+        const uint16_t* ada_step = (const uint16_t*)rad_buf_ptr(c, m.b_ada) +
+                                   (lane * m.S + V->step) * L * kMaxSegs * m.Ws;
+        for (int64_t l = 0; l < L; ++l) {
+            RAD_ISSUE_N(c, m.op_gmod_copy, ncell_base,
+                        RAD_P_T2(ada_step + l * kMaxSegs * m.Ws, RAD_BF16, ncell_base, m.Ws),
+                        brow_slice(m.b_gmod_loc, l * kMaxGeiruCells, ncell_base, m.Ws));
+        }
+        const uint16_t* nout_step = (const uint16_t*)rad_buf_ptr(c, m.b_nout) +
+                                    (lane * m.S + V->step) * (int64_t)kMaxSegs * 2 * D;
+        RAD_ISSUE_N(c, m.op_gnout_copy, ncell_base,
+                    RAD_P_T2(nout_step, RAD_BF16, ncell_base, 2 * D),
+                    brow_slice(m.b_gnout, 0, ncell_base, 2 * D));
+
+        const int64_t ranges[2][3] = {
+            { 0, V->geiru_n_extra_a, 2 },
+            { V->geiru_n_extra_a, V->geiru_n_extra, 0 }
+        };
+        for (int p = 0; p < 2; ++p) {
+            const int64_t start = ranges[p][0], end = ranges[p][1];
+            const int md = (int)ranges[p][2];
+            for (int64_t off = start; off < end; off += m.S) {
+                const int64_t ck = std::min<int64_t>(m.S, end - off);
+                const RadOperand teff = praw(V->geiru_teff_d + off, RAD_F32, ck);
+                if (m.curve > 0) {
+                    RAD_ISSUE_N(c, m.op_temb, ck, teff, brows(m.b_temb, ck), RAD_W(m.w_ttable));
+                } else {
+                    RAD_ISSUE_N(c, m.op_temb, ck, teff, brows(m.b_tproj, ck));
+                    RAD_ISSUE_N(c, m.op_t1, ck, brows(m.b_tproj, ck), RAD_W(m.w_t1),
+                                RAD_W(m.b_t1), RAD_NONE, brows(m.b_te1, ck));
+                    RAD_ISSUE_N(c, m.op_ts, ck, brows(m.b_te1, ck), brows(m.b_te1s, ck));
+                    RAD_ISSUE_N(c, m.op_t2, ck, brows(m.b_te1s, ck), RAD_W(m.w_t2),
+                                RAD_W(m.b_t2), RAD_NONE, brows(m.b_temb, ck));
+                    RAD_ISSUE_N(c, m.op_ts2, ck, brows(m.b_temb, ck), brows(m.a_temb.x, ck));
+                    RAD_ISSUE_N(c, m.q_temb.op, ck, brows(m.a_temb.x, ck),
+                                brows(m.a_temb.cq(), ck), brows(m.a_temb.cs(), ck));
+                }
+                for (int64_t l = 0; l < L; ++l) {
+                    const DitBlock& B = m.dit[(size_t)l];
+                    const RadOperand gdst =
+                        brow_slice(m.b_gmod_loc, l * kMaxGeiruCells + ncell_base + off, ck, m.Ws);
+                    if (m.curve > 0) {
+                        RAD_ISSUE_N(c, B.op_ada[md], ck, brow_slice(m.a_temb.x, 0, ck, td),
+                                    RAD_W(B.ada_w[md]), RAD_W(B.ada_b[md]), RAD_NONE,
+                                    brows(m.b_adat, ck));
+                        RAD_ISSUE_N(c, m.op_gmod_scatter, ck, brows(m.b_adat, ck), gdst);
+                    } else if (m.ada_i8) {
+                        RAD_ISSUE_N(c, B.op_ada[md], ck, brow_slice(m.a_temb.q8, 0, ck, td),
+                                    brow_slice(m.a_temb.s8, 0, ck, td / m.ada_g8),
+                                    RAD_W(B.ada[md].w), RAD_W(B.ada[md].s), brows(m.b_adat, ck),
+                                    RAD_NONE, RAD_NONE);
+                        RAD_ISSUE_N(c, B.op_ada_b[md], ck, brows(m.b_adat, ck),
+                                    RAD_W(B.ada_b[md]), gdst);
+                    } else {
+                        RAD_ISSUE_N(c, B.op_ada[md], ck, brow_slice(m.a_temb.q, 0, ck, td),
+                                    brow_slice(m.a_temb.s, 0, ck, td / RAD_SCALE_GROUP),
+                                    RAD_W(B.ada[md].w), RAD_W(B.ada[md].s), RAD_W(B.ada_b[md]),
+                                    brows(m.b_adat, ck));
+                        RAD_ISSUE_N(c, m.op_gmod_scatter, ck, brows(m.b_adat, ck), gdst);
+                    }
+                }
+                RAD_ISSUE_N(c, m.op_no, ck, brow_slice(m.a_temb.x, 0, ck, td), RAD_W(m.w_no),
+                            RAD_W(m.b_no), RAD_NONE,
+                            brow_slice(m.b_gnout, ncell_base + off, ck, 2 * D));
+            }
+        }
+        (void)fd;
+        if (g.world > 1) {
+            RAD_ISSUE_N(c, m.op_gmod_gather, L * kMaxGeiruCells * m.Ws,
+                        brows(m.b_gmod_loc, L * kMaxGeiruCells),
+                        brows(m.b_gmod, (int64_t)g.world * L * kMaxGeiruCells));
+        }
+    }
+
+    /* The Geiru carry: the held window's rows (video) and the soundtrack's, re-imposed after the
+     * first draw and after every step (constraint 3 of the handoff: one scalar sigma a sampler, so
+     * a held row is put back on its own trajectory x = (1 - m s) clean + m s eps). */
+    GeiruWin gw;
+    const bool geiru_any = (V->geiru_flags & (1 | 2 | 8)) != 0;
+    if (geiru_any && !geiru_win(c, V, m, &gw)) return;
+    const bool geiru_v = geiru_any && gw.n > 0 && V->vmask_d;
+    const bool geiru_a = ((V->geiru_flags & 2) != 0) && V->amask_d && arows > 0;
+    const int64_t a_steps = V->geom.n_audio, H = m.maxH;
+    auto reimpose_v = [&](const float* sigma, bool with_x0) {
+        RAD_ISSUE_N(c, m.op_freimpose_v, gw.rows(),
+                    brow_slice(m.b_vclean, lane * H, gw.rows(), kPatchVals),
+                    brow_slice(m.b_vstate, lane * m.maxV + gw.lo * gw.ppf, gw.rows(), kPatchVals),
+                    brow_slice(m.b_veps, lane * H, gw.rows(), kPatchVals),
+                    praw(V->vmask_d + gw.lo, RAD_F32, gw.n), praw(V->geom_d, RAD_I32, RAD_VGEOM_N),
+                    praw(sigma, RAD_F32, 1),
+                    with_x0 ? brow_slice(m.b_vx0, lane * m.maxV + gw.lo * gw.ppf, gw.rows(),
+                                         kPatchVals)
+                            : RAD_NONE);
+    };
+    auto reimpose_a = [&](const float* sigma, bool with_x0) {
+        RAD_ISSUE_N(c, m.op_freimpose_a, arows,
+                    brow_slice(m.b_aclean, lane * m.maxA, arows, kAudioC),
+                    brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
+                    brow_slice(m.b_aeps, lane * m.maxA, arows, kAudioC),
+                    praw(V->amask_d, RAD_F32, a_steps), praw(V->geom_d, RAD_I32, RAD_VGEOM_N),
+                    praw(sigma, RAD_F32, 1),
+                    with_x0 ? brow_slice(m.b_ax0, lane * m.maxA, arows, kAudioC) : RAD_NONE);
+    };
+
     if (V->step == 0) {
         RAD_ISSUE_N(c, m.op_rnd_v, vrows, praw(V->first_d, RAD_I32, 1), praw(V->seed, RAD_U32, 2),
                     lane_d, praw(V->lat_cu, RAD_I32, 2), brows(m.b_vstate, La * m.maxV));
         RAD_ISSUE_N(c, m.op_rnd_a, arows, praw(V->first_d, RAD_I32, 1),
                     praw(V->seed + 2, RAD_U32, 2), lane_d, praw(V->lat_cu + 2, RAD_I32, 2),
                     brows(m.b_astate, La * m.maxA));
+        /* The draw's noise on the held rows is their eps for every step; then the rows go to the
+         * first step's sigma (sched[1] video, sched[4] soundtrack). */
+        if (geiru_v) {
+            RAD_ISSUE_N(c, m.op_fcopy_v, gw.rows(),
+                        brow_slice(m.b_vstate, lane * m.maxV + gw.lo * gw.ppf, gw.rows(), kPatchVals),
+                        brow_slice(m.b_veps, lane * H, gw.rows(), kPatchVals),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+            reimpose_v(V->sched + 1, false);
+        }
+        if (geiru_a) {
+            RAD_ISSUE_N(c, m.op_fcopy_a, arows,
+                        brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC),
+                        brow_slice(m.b_aeps, lane * m.maxA, arows, kAudioC),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+            reimpose_a(V->sched + 4, false);
+        }
     }
     /* The whole row whatever the groups: the gather's kernel is specialised to the width it was
-     * declared at. */
+     * declared at (skipped when has_geiru_mod already populated m.b_gmod). */
     const int64_t row = L * kMaxSegs * m.Ws, ti = lane * m.S + V->step;
-    if (g.world > 1)
-        RAD_ISSUE_N(c, m.op_modg, row, brow_slice(m.b_ada, ti, 1, row),
-                    brows(m.b_modg, (int64_t)g.world * L * kMaxSegs));
-    else
-        RAD_ISSUE_N(c, m.op_modg, 1, brow_slice(m.b_ada, ti, 1, row),
-                    RAD_P_T2(rad_buf_ptr(c, m.b_modg), RAD_BF16, 1, row));
+    if (!has_geiru_mod) {
+        if (g.world > 1)
+            RAD_ISSUE_N(c, m.op_modg, row, brow_slice(m.b_ada, ti, 1, row),
+                        brows(m.b_modg, (int64_t)g.world * L * kMaxSegs));
+        else
+            RAD_ISSUE_N(c, m.op_modg, 1, brow_slice(m.b_ada, ti, 1, row),
+                        RAD_P_T2(rad_buf_ptr(c, m.b_modg), RAD_BF16, 1, row));
+    }
 
     RAD_ISSUE_N(c, m.op_text, nt, brows(m.b_text, La * kMaxText), lane_d,
                 praw(V->seg_cu, RAD_I32, 2), brows(m.b_h, nt));
@@ -3173,29 +3518,30 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     }
 
     const RadOperand segs = praw(V->seg_cu, RAD_I32, nfine + 1);
+    if (has_geiru_mod) {
+        ng = V->geiru_n_mod_segs;
+        ncell = ncell_base + V->geiru_n_extra;
+    }
     /* The attention takes the segments, the modulated norms the modulation groups and, with
-     * references, the cell each group reads (mod_cu's tail). */
+     * references or Geiru per-frame masks, the cell each group reads (mod_cu's tail). */
     const RadOperand mod_segs = praw(V->mod_cu, RAD_I32, ng + 1);
-    const RadOperand mod_col = V->ref_tab ? praw(V->mod_cu + ng + 1, RAD_I32, ng) : RAD_NONE;
+    const RadOperand mod_col =
+        (V->ref_tab || has_geiru_mod) ? praw(V->mod_cu + ng + 1, RAD_I32, ng) : RAD_NONE;
     const int64_t vcell = V->ref_tab ? grp.col.back() : kSegs - 1;
     const RadOperand geom = praw(V->geom_d, RAD_I32, RAD_VGEOM_N);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     const RadOperand pos = praw2(V->pos, RAD_F32, 3, R);
     /* Chunk k of block l's six, for every group: on rank k / (6 / world), at its column. */
     const int64_t per = 6 / g.world, nD = D / m.a_hm.cg();
+    const rad_buf mod_buf = has_geiru_mod ? m.b_gmod : m.b_modg;
+    const int64_t mod_stride = has_geiru_mod ? (int64_t)kMaxGeiruCells : (int64_t)kMaxSegs;
     auto mod = [&](int64_t l, int k, int chunks) {
         const int64_t r = k / per;
-        return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs, m.Ws, (k % per) * D, chunks * D,
-                       ncell);
+        return bcol_at(mod_buf, r * L * mod_stride + l * mod_stride, m.Ws, (k % per) * D,
+                       chunks * D, ncell);
     };
-    /* Two halves of the rows with more than one rank. Everything between two attentions is
-     * row-local, so a half computes exactly the bits the whole would, and each half's all-reduces
-     * run on lane 1 while lane 0 computes the other half; the attention stays whole. The second
-     * half starts at the video's middle row, so it is video alone: the batch's one-sequence
-     * cu_seqlens and the video's modulation (its cell alone) stand for the tables. Lane 0 waits
-     * for a half's all-reduce before its first reader, issued before the next all-reduce goes to
-     * lane 1 (a join orders a lane behind everything issued on the other). */
-    const bool split = g.world > 1;
+    /* Two halves of the rows with more than one rank (disabled when Geiru expands video cells). */
+    const bool split = g.world > 1 && !has_geiru_mod;
     const int64_t cut = split ? vseg + vrows / 2 : R;
     const int64_t hr0[2] = { 0, cut }, hn[2] = { cut, R - cut };
     const int nh = split ? 2 : 1;
@@ -3203,7 +3549,7 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     auto modh = [&](int h, int64_t l, int k, int chunks) {
         if (h == 0) return mod(l, k, chunks);
         const int64_t r = k / per;
-        return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs + vcell, m.Ws, (k % per) * D,
+        return bcol_at(mod_buf, r * L * mod_stride + l * mod_stride + vcell, m.Ws, (k % per) * D,
                        chunks * D, 1);
     };
     /* A half's partial sums across the ranks, kArRows rows a message, on lane 1 when split. */
@@ -3276,12 +3622,18 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
         }
     }
     wait_ar();
-    /* Row (lane, step) of the table, kMaxSegs cells of 2 D. */
-    const char* nout = (const char*)rad_buf_ptr(c, m.b_nout) +
-                       (lane * m.S + V->step) * (int64_t)kMaxSegs * 2 * D * (int64_t)sizeof(uint16_t);
-    RAD_ISSUE_N(c, m.op_nout, R, brows(m.b_ao, R), mod(L - 1, 5, 1),
-                RAD_P_T2(nout, RAD_BF16, ncell, 2 * D), RAD_W(m.w_no_n), mod_segs, brows(m.b_h, R),
-                brows(m.b_hn, R), mod_col);
+    /* Row (lane, step) of the table, kMaxSegs cells of 2 D (or m.b_gnout for Geiru). */
+    if (has_geiru_mod) {
+        RAD_ISSUE_N(c, m.op_nout, R, brows(m.b_ao, R), mod(L - 1, 5, 1), brows(m.b_gnout, ncell),
+                    RAD_W(m.w_no_n), mod_segs, brows(m.b_h, R), brows(m.b_hn, R), mod_col);
+    } else {
+        const char* nout = (const char*)rad_buf_ptr(c, m.b_nout) +
+                           (lane * m.S + V->step) * (int64_t)kMaxSegs * 2 * D *
+                           (int64_t)sizeof(uint16_t);
+        RAD_ISSUE_N(c, m.op_nout, R, brows(m.b_ao, R), mod(L - 1, 5, 1),
+                    RAD_P_T2(nout, RAD_BF16, ncell, 2 * D), RAD_W(m.w_no_n), mod_segs,
+                    brows(m.b_h, R), brows(m.b_hn, R), mod_col);
+    }
 
     /* The heads, in f32 over parts of the rows. */
     auto heads = [&](rad_op op, rad_weight w, rad_weight bias, int64_t first, int64_t n, int64_t nout_c,
@@ -3317,6 +3669,13 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                     praw(V->sched + 4, RAD_F32, 1), praw(V->sched + 5, RAD_F32, 1),
                     brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC));
     }
+    /* After the step the held rows go to the next sigma (sched[2] / sched[5], 0 on the last step,
+     * which lands them on their clean latents); res_multistep's last estimate on them is their
+     * clean latent. The last step then puts back what the keystone covered. */
+    const bool mult = V->sampler == RAD_SAMPLER_RES_MULTISTEP;
+    if (geiru_v) reimpose_v(V->sched + 2, mult);
+    if (geiru_a) reimpose_a(V->sched + 5, mult);
+    if (geiru_v && V->n_steps > 0 && V->step == V->n_steps - 1) keystone_restore(c, V, m, gw);
 }
 
 /* The soundtrack: both channels, each a sequence, through the audio decoder, then interleaved. */
@@ -3749,6 +4108,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     switch (batch->gen) {
+    case RAD_GEN_PASS_VLOAD:   step_vload(c, batch, m); return;
+    case RAD_GEN_PASS_VSAVE:   step_vsave(c, batch, m); return;
     case RAD_GEN_PASS_VCOND:   step_cond(c, batch, m); return;
     case RAD_GEN_PASS_VSTEP:   step_dit(c, batch, m); return;
     case RAD_GEN_PASS_ADECODE: step_audio(c, batch, m); return;

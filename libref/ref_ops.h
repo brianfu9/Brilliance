@@ -250,6 +250,7 @@ REF_OP_DECL(ref_rms_mod);
 REF_OP_DECL(ref_rms_mod_had_quant_i8g);
 REF_OP_DECL(ref_flow_x0_step);
 REF_OP_DECL(ref_flow_res_multistep);
+REF_OP_DECL(ref_flow_mask_reimpose);
 /* ref_video.cpp */
 REF_OP_DECL(ref_patch_unfold);
 REF_OP_DECL(ref_vtile_gather);

@@ -27,6 +27,7 @@
 #pragma once
 #include "video.h"
 #include "driver_base.h"
+#include "../../arch/minimaxh3/rad_h3_latent_io.h"
 
 namespace rad {
 namespace gen {
@@ -34,7 +35,8 @@ namespace gen {
 namespace detail {
 enum { V_TOK, V_POS, V_CU, V_ROPE, V_GEOM, V_SCHED, V_TV, V_TA, V_SEED, V_LANE, V_FIRST,
        V_SEG, V_MOD, V_LAT, V_UP, V_MMROW, V_ENCPIX, V_ENCCRD, V_ENCCU, V_ENCPX, V_ENCSM,
-       V_ENCG, V_IMG, V_GUIDE, V_REG_N };
+       V_ENCG, V_IMG, V_GUIDE, V_PREV_VLAT, V_PREV_ALAT, V_KEY_VLAT, V_VMASK, V_AMASK,
+       V_GEIRU_TEFF, V_GEIRU_MD, V_REG_N };
 
 /* A step's packed sequence with references in (rad_arch_video_pack). */
 struct VideoPack {
@@ -70,6 +72,19 @@ struct VideoJob {
     float         guidance[8] = {};
     int32_t       n_neg = 0;
     bool          auto_len = false;
+    /* The Geiru carry (rad_h3_latent_io.h): the decoded latents, the plan, and its passes
+     * (VLOAD before the first step, VSAVE after the last). */
+    bool                  save_latent = false;
+    bool                  has_prev_latent = false;
+    bool                  has_keystone_latent = false;
+    bool                  vload_done = false;
+    bool                  vsave_done = false;
+    rad_h3::H3Latent      prev_latent;
+    rad_h3::H3Latent      keystone_latent;
+    rad_h3::H3GeiruInput  geiru_in;
+    rad_h3::H3GeiruPlan   geiru_plan;
+    int32_t               ppf = 0;
+    int32_t               fps = 24;
     int32_t  lane = -1;
     bool     admitted = false;
     bool     cond_done = false;
@@ -126,7 +141,10 @@ private:
            R_MMROW = detail::V_MMROW, R_ENCPIX = detail::V_ENCPIX, R_ENCCRD = detail::V_ENCCRD,
            R_ENCCU = detail::V_ENCCU, R_ENCPX = detail::V_ENCPX, R_ENCSM = detail::V_ENCSM,
            R_ENCG = detail::V_ENCG, R_IMG = detail::V_IMG, R_GUIDE = detail::V_GUIDE,
-           R_N = detail::V_REG_N };
+           R_PREV_VLAT = detail::V_PREV_VLAT, R_PREV_ALAT = detail::V_PREV_ALAT,
+           R_KEY_VLAT = detail::V_KEY_VLAT, R_VMASK = detail::V_VMASK,
+           R_AMASK = detail::V_AMASK, R_GEIRU_TEFF = detail::V_GEIRU_TEFF,
+           R_GEIRU_MD = detail::V_GEIRU_MD, R_N = detail::V_REG_N };
 
     void fini_extra();
     const RadBatch* pick_pass_locked(int step);
@@ -147,7 +165,9 @@ private:
     void stage_seed(const Job& j);
 
     const RadBatch* build_cond(Job& j, int step);
+    const RadBatch* build_vload(Job& j, int step);
     const RadBatch* build_step(Job& j, int step);
+    const RadBatch* build_vsave(Job& j, int step);
     const RadBatch* build_upscale(Job& j, int step);
     const RadBatch* build_audio(Job& j, int step);
     const RadBatch* build_chunk(Job& j, int step);
@@ -172,6 +192,8 @@ private:
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
+    uint16_t*           latent_host_ = nullptr;     /* latent_out's readback, bf16 [...] */
+    int64_t             latent_bytes_ = 0;
     std::vector<RadVideoGenBatch> vout_;
 };
 

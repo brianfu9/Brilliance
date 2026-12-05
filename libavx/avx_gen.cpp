@@ -863,6 +863,63 @@ AVX_KERNEL(kd_step) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ flow_mask_reimpose */
+/* libref's ref_flow_mask_reimpose (ref_gen.cpp) line for line: scalar f32, the same roundings, so
+ * bit for bit. A Geiru carry touches a few thousand rows a step, so no vector form is needed.
+ * mode 0 video re-impose (mask index r / ppf), 1 audio re-impose (r % n_audio), 2 copy clean into
+ * x, 3 video restore, 4 audio restore. */
+AVX_KERNEL(flow_mask_reimpose) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *clean = &a->t[0], *x = &a->t[1];
+    const RadTensor *eps = rad_arg_in(a, 2), *mask = rad_arg_in(a, 3), *geom = rad_arg_in(a, 4);
+    const RadTensor *sg = rad_arg_in(a, 5), *x0 = rad_arg_in(a, 6);
+    const int64_t n = p_int(a, "n", 0), mode = p_int(a, "mode", 0);
+    if (n <= 0 || mode < 0 || mode > 4) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(x, n);
+    if (rows <= 0 || rows_of(clean, n) < rows) return RAD_E_SHAPE;
+    const int64_t cs = laststride(clean), xs = laststride(x);
+    if (mode == 2) {
+        AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t cb = rowoff(clean, r, n), xb = rowoff(x, r, n);
+            for (int64_t c = 0; c < n; ++c) stt(x, xb + c * xs, ldt(clean, cb + c * cs));
+        }
+        return RAD_OK;
+    }
+    const bool is_audio = (mode == 1 || mode == 4);
+    const bool restore_only = (mode == 3 || mode == 4);
+    if (!mask || !geom) return RAD_E_INVAL;
+    if (!restore_only && (!eps || !sg || rows_of(eps, n) < rows || numel(sg) < 1))
+        return RAD_E_INVAL;
+    if (x0 && !restore_only && rows_of(x0, n) < rows) return RAD_E_SHAPE;
+    if (numel(geom) < (is_audio ? 5 : 37)) return RAD_E_SHAPE;
+    const int64_t group = is_audio ? ld_int_dt(geom->dtype, geom->data, offlin(geom, 4))
+                                   : ld_int_dt(geom->dtype, geom->data, offlin(geom, 36));
+    if (group <= 0) return RAD_E_SHAPE;
+    const int64_t m_len = numel(mask);
+    const float sig = restore_only ? 0.0f : ldt(sg, offlin(sg, 0));
+    const int64_t es = eps ? laststride(eps) : 1;
+    const int64_t x0s = x0 ? laststride(x0) : 1;
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t midx = is_audio ? (r % group) : (r / group);
+        if (midx < 0 || midx >= m_len) continue;
+        const float m = ldt(mask, offlin(mask, midx));
+        if (!(m < 1.0f)) continue;
+        const int64_t cb = rowoff(clean, r, n), xb = rowoff(x, r, n);
+        const int64_t eb = eps ? rowoff(eps, r, n) : 0;
+        const int64_t ob = x0 ? rowoff(x0, r, n) : 0;
+        const float s = restore_only ? 0.0f : (m * sig);
+        for (int64_t c = 0; c < n; ++c) {
+            const float cl = ldt(clean, cb + c * cs);
+            const float val = (s == 0.0f) ? cl : ((1.0f - s) * cl + s * ldt(eps, eb + c * es));
+            stt(x, xb + c * xs, val);
+            if (x0 && !restore_only) stt(x0, ob + c * x0s, cl);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ flow_x0_step */
 /* x' = f32(f32(r x) + f32(f32(1 - r) d)) with d = f32(x + f32((1 - t) v)) and
  * r = sigma_next / sigma: libref's f32 steps bit for bit, `keep` holding each product to its own

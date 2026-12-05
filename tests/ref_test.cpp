@@ -26,10 +26,14 @@
 #include "rad_kv_fp8.h"
 #include "rad_kv_i4r.h"
 #include "rad_yarn.h"
+#include "../arch/minimaxh3/rad_h3_latent_io.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <deque>
+#include <filesystem>
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2542,7 +2546,8 @@ TEST(op_vocabulary) {
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
-        "rms_mod", "rms_mod_had_quant_i8g", "flow_x0_step", "flow_res_multistep", "patch_unfold",
+        "rms_mod", "rms_mod_had_quant_i8g", "flow_x0_step", "flow_res_multistep",
+        "flow_mask_reimpose", "patch_unfold",
         "vtile_gather",
         "vtile_stitch", "grid_pos3", "snake_aa",
         /* Its step-distilled form's video sparse attention: the tile selection and the
@@ -14224,6 +14229,7 @@ std::vector<Geo> geometries() {
                                             .i("gated", 1).s("dtype", "bf16").s("norm", "layer")),
         G("flow_x0_step", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("flow_res_multistep", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("flow_mask_reimpose", "M", 3, a.i("M", R).i("n", 8).i("mode", 0).s("dtype", "f32")),
         G("patch_unfold", "M", 32, a.i("M", R).i("C", 3).i("pt", 1).i("ph", 2).i("pw", 2)
                                    .s("mul", "1 2 3").s("add", "0 1 2").s("dtype", "f32")),
         G("vtile_gather", "M", 60, a.i("M", R).i("n", 8).i("tile", 2).i("overlap", 1)
@@ -15287,3 +15293,454 @@ TEST(wan_vae_norm_rounds_length_before_division) {
         .s("act", "none").s("dtype", "bf16")));
     CHECK_EQ(y.at(0), 2.78125f); CHECK_EQ(y.at(1), 0.46484375f);
 }
+
+/* ================================================================== the Geiru carry */
+/* .h3lat: the header, the patch-folded video [latents, ppf, 96] then the channel-first stereo
+ * soundtrack [2, steps, 32], from f32 lane rows and from bf16 payload alike; a damaged file is
+ * refused. */
+TEST(h3lat_round_trips_patch_folded_video_and_channel_first_stereo_audio) {
+    rad_h3::H3LatentHeader h;
+    h.width = 256; h.height = 192; h.chunks = 7; h.ppf = 12;   /* (192/32) * (256/32) / ... */
+    h.video_latents = 3; h.audio_steps = 5; h.fps = 24;
+    const size_t nv = 3 * 12 * 96, na = 2 * 5 * 32;
+    CHECK_EQ(rad_h3::h3_latent_payload_elems(h), nv + na);
+    std::vector<float> v(nv), au(na);
+    for (size_t i = 0; i < nv; ++i) v[i] = round_dt(RAD_BF16, 0.01f * (float)((i * 37) % 401) - 2.0f);
+    /* Channel 1's step t is row n_audio + t: a value that names its channel and step. */
+    for (int64_t ch = 0; ch < 2; ++ch)
+        for (int64_t t = 0; t < 5; ++t)
+            for (int64_t c = 0; c < 32; ++c)
+                au[(size_t)((ch * 5 + t) * 32 + c)] = (float)(ch * 100 + t * 10) + 0.5f * (float)(c % 4);
+    std::vector<uint8_t> bytes;
+    std::string err;
+    REQUIRE(rad_h3::encode_h3_latent(h, v.data(), au.data(), &bytes, &err));
+    CHECK_EQ(bytes.size(), rad_h3::kH3LatHeaderSize + 2 * (nv + na));
+    CHECK(std::memcmp(bytes.data(), "H3LT", 4) == 0);
+    rad_h3::H3Latent d;
+    REQUIRE(rad_h3::decode_h3_latent(bytes.data(), bytes.size(), &d, &err));
+    CHECK_EQ(d.hdr.width, 256u); CHECK_EQ(d.hdr.height, 192u); CHECK_EQ(d.hdr.chunks, 7u);
+    CHECK_EQ(d.hdr.ppf, 12u); CHECK_EQ(d.hdr.video_latents, 3u); CHECK_EQ(d.hdr.audio_steps, 5u);
+    REQUIRE_EQ(d.video.size(), nv);
+    REQUIRE_EQ(d.audio.size(), na);
+    int64_t bad = 0;
+    for (size_t i = 0; i < nv; ++i) bad += rad_h3::bf16_to_f32(d.video[i]) != v[i];
+    CHECK_EQ(bad, (int64_t)0);
+    /* Latent 2, patch row 11, value 95: [latents, ppf, 96] in order. */
+    CHECK_EQ(rad_h3::bf16_to_f32(d.video[(2 * 12 + 11) * 96 + 95]), v[(2 * 12 + 11) * 96 + 95]);
+    /* Channel 1 starts after channel 0's whole run: its own stride, steps * 32. */
+    CHECK_EQ(rad_h3::bf16_to_f32(d.audio[(size_t)((1 * 5 + 3) * 32)]), 130.0f);
+    CHECK_EQ(rad_h3::bf16_to_f32(d.audio[(size_t)((0 * 5 + 4) * 32 + 2)]), 41.0f);
+    /* The bf16 payload form writes the same bytes. */
+    std::vector<uint16_t> payload(d.video);
+    payload.insert(payload.end(), d.audio.begin(), d.audio.end());
+    std::vector<uint8_t> again;
+    REQUIRE(rad_h3::encode_h3_latent_bf16(h, payload.data(), &again, &err));
+    CHECK(again == bytes);
+    /* A file on disk and back. */
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("h3lat_test_" + std::to_string((long long)::getpid()) + ".h3lat")).string();
+    REQUIRE(rad_h3::write_h3_latent_file(path, bytes.data(), bytes.size(), &err));
+    rad_h3::H3Latent f;
+    REQUIRE(rad_h3::read_h3_latent_file(path, &f, &err));
+    CHECK(f.video == d.video);
+    CHECK(f.audio == d.audio);
+    std::filesystem::remove(path);
+    /* Refused: a bad magic, a short payload, a version this build does not know. */
+    rad_h3::H3Latent no;
+    std::vector<uint8_t> b2 = bytes;
+    b2[0] = 'X';
+    CHECK(!rad_h3::decode_h3_latent(b2.data(), b2.size(), &no, &err));
+    CHECK(!rad_h3::decode_h3_latent(bytes.data(), bytes.size() - 2, &no, &err));
+    b2 = bytes;
+    b2[4] = 9;
+    CHECK(!rad_h3::decode_h3_latent(b2.data(), b2.size(), &no, &err));
+    CHECK(!rad_h3::decode_h3_latent(bytes.data(), 20, &no, &err));
+}
+
+/* The quantization rule (rad_h3_latent_io.h): 0 locks, 1 frees, between to multiples of 1/K. */
+TEST(geiru_masks_quantize_to_a_few_levels_a_modality) {
+    CHECK_EQ(rad_h3::quantize_mask(0.0f, 5), 0.0f);
+    CHECK_EQ(rad_h3::quantize_mask(-1.0f, 5), 0.0f);
+    CHECK_EQ(rad_h3::quantize_mask(std::nanf(""), 5), 0.0f);
+    CHECK_EQ(rad_h3::quantize_mask(1.0f, 5), 1.0f);
+    CHECK_EQ(rad_h3::quantize_mask(1.7f, 5), 1.0f);
+    CHECK_EQ(rad_h3::quantize_mask(0.05f, 5), 0.0f);
+    CHECK_EQ(rad_h3::quantize_mask(0.31f, 5), 0.4f);
+    CHECK_EQ(rad_h3::quantize_mask(0.95f, 5), 1.0f);
+    CHECK_EQ(rad_h3::quantize_mask(0.5f, 3), 2.0f / 3.0f);
+    CHECK_EQ(rad_h3::quantize_mask(0.2f, 3), 1.0f / 3.0f);
+    /* Every value lands on one of at most K + 1 levels. */
+    std::vector<float> seen;
+    for (int i = 0; i <= 1000; ++i) {
+        const float q = rad_h3::quantize_mask((float)i / 1000.0f, rad_h3::kGeiruVideoLevels);
+        if (std::find(seen.begin(), seen.end(), q) == seen.end()) seen.push_back(q);
+    }
+    CHECK_EQ(seen.size(), (size_t)rad_h3::kGeiruVideoLevels + 1);
+    CHECK(rad_h3::kGeiruMaxCells >= 8 + rad_h3::kGeiruVideoLevels + rad_h3::kGeiruAudioLevels);
+}
+
+/* Geiru Context, Context Noise and Keystone on a 7-chunk clip carried into the next (124 frames,
+ * 37 latents, 207 audio steps; overlap 39 frames). Every number is nodes.py's /
+ * clown_context_noise.py's / clown_keyframe.py's for the same input. */
+TEST(geiru_plan_holds_the_tail_ramps_the_noise_and_locks_the_keystone) {
+    rad_h3::H3GeiruInput in;
+    in.has_prev = true;
+    in.prev_video_latents = 37; in.prev_audio_steps = 207; in.prev_ppf = 64;
+    in.cur_video_latents = 37; in.cur_audio_steps = 207; in.cur_ppf = 64;
+    in.overlap_frames = 39;
+    in.hold_audio = 1;
+    in.audio_feather_ticks = 4;
+    std::string err;
+    rad_h3::H3GeiruPlan p;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.aligned_ov_frames, 39);
+    CHECK_EQ(p.v_hold, 12);           /* _latents_in(39) = 5 * 2 + 2 */
+    CHECK_EQ(p.v_src0, 25);           /* 5 * ((124 - 39) / 17) */
+    CHECK_EQ(p.v_dst0, 0);
+    for (int t = 0; t < 37; ++t) CHECK_EQ(p.vmask[(size_t)t], t < 12 ? 0.0f : 1.0f);
+    /* The soundtrack: the whole overlap from frame 0, round(85 * 5 / 3) = 142 on. */
+    CHECK_EQ(p.a_src0, 142);
+    CHECK_EQ(p.a_dst0, 0);
+    CHECK_EQ(p.a_hold, 65);           /* round(39 * 5 / 3) */
+    /* The half-cosine feather over the last 4, quantized to thirds: 0, 1/3, 2/3, 1. */
+    CHECK_EQ(p.amask[60], 0.0f);
+    CHECK_EQ(p.amask[61], 0.0f);
+    CHECK_EQ(p.amask[62], 1.0f / 3.0f);
+    CHECK_EQ(p.amask[63], 2.0f / 3.0f);
+    CHECK_EQ(p.amask[64], 1.0f);
+    CHECK_EQ(p.amask[65], 1.0f);
+    CHECK_EQ(p.a_levels, 3);
+    CHECK_EQ(p.v_levels, 1);
+    CHECK_EQ(p.win_lo, 0);
+    CHECK_EQ(p.win_n, 12);
+
+    /* drop_first 17: one block off the window's start, the video held from latent 5. */
+    in.drop_first = 17;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.v_hold, 7);
+    CHECK_EQ(p.v_src0, 30);
+    CHECK_EQ(p.v_dst0, 5);
+    CHECK_EQ(p.a_dst0, 0);            /* the soundtrack still from frame 0 */
+    CHECK_EQ(p.a_hold, 65);
+    in.drop_first = 0;
+
+    /* Context Noise, strength 1, linear, latent 0 skipped: 11 latents from 1 (m = 1, free) down
+     * to 11 (m = 0, clean at the join), on fifths. */
+    in.context_noise_strength = 1.0f;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.vmask[0], 0.0f);
+    CHECK_EQ(p.vmask[1], 1.0f);
+    CHECK_EQ(p.vmask[11], 0.0f);
+    for (int t = 1; t < 11; ++t) {
+        CHECK(p.vmask[(size_t)t] >= p.vmask[(size_t)t + 1]);
+        const float k = p.vmask[(size_t)t] * 5.0f;
+        CHECK_EQ(k, std::round(k));
+    }
+    CHECK_EQ(p.vmask[6], 0.6f);       /* 1 - 5/10 = 0.5 -> 3/5 */
+    CHECK(p.v_levels <= rad_h3::kGeiruVideoLevels);
+    /* ease: (1 - pos)^2, lower than linear. */
+    in.context_noise_fade = rad_h3::H3_NOISE_FADE_EASE;
+    rad_h3::H3GeiruPlan pe;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &pe, &err));
+    for (int t = 1; t < 12; ++t) CHECK(pe.vmask[(size_t)t] <= p.vmask[(size_t)t]);
+    in.context_noise_fade = rad_h3::H3_NOISE_FADE_LINEAR;
+    /* degradation_protection off: no noise, no keystone. */
+    in.degradation_protection = 0;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.vmask[1], 0.0f);
+    in.degradation_protection = 1;
+
+    /* Keystone: the source's latent 0 into latent 0, which covers a held latent (kept, put back
+     * after); with no previous clip it covers nothing. */
+    in.context_noise_strength = 0.0f;
+    in.has_keystone = true; in.keystone_video_latents = 37; in.keystone_ppf = 64;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK(p.keystone_active);
+    CHECK_EQ(p.keystone_src_idx, 0);
+    CHECK_EQ(p.keystone_dst_idx, 0);
+    CHECK(p.save_key_orig);
+    in.drop_first = 17;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK(!p.save_key_orig);
+    CHECK_EQ(p.vmask[0], 0.0f);
+    CHECK_EQ(p.win_lo, 0);
+    CHECK_EQ(p.win_n, 12);            /* latent 0 and the held 5..11 */
+    in.drop_first = 0;
+    in.keystone_placement = rad_h3::H3_KEYSTONE_PLACE_LAST_HELD;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.keystone_dst_idx, 11);
+    in.keystone_placement = rad_h3::H3_KEYSTONE_PLACE_FRAME0;
+    rad_h3::H3GeiruInput solo = in;
+    solo.has_prev = false;
+    REQUIRE(rad_h3::compute_geiru_plan(solo, &p, &err));
+    CHECK(p.keystone_active);
+    CHECK(!p.save_key_orig);
+    CHECK_EQ(p.win_n, 1);
+
+    /* Refused: a mismatched size, a window past 17 latents, nothing left to hold. */
+    rad_h3::H3GeiruInput bad = in;
+    bad.prev_ppf = 63;
+    CHECK(!rad_h3::compute_geiru_plan(bad, &p, &err));
+    bad = in;
+    bad.keystone_ppf = 63;
+    CHECK(!rad_h3::compute_geiru_plan(bad, &p, &err));
+    bad = in;
+    bad.overlap_frames = 73;          /* 22 latents */
+    CHECK(!rad_h3::compute_geiru_plan(bad, &p, &err));
+    CHECK(err.find("17 latents") != std::string::npos);
+    bad = in;
+    bad.overlap_frames = 22;          /* one block + 5: dropping one block from each end */
+    bad.drop_first = 17; bad.drop_last = 17;
+    CHECK(!rad_h3::compute_geiru_plan(bad, &p, &err));
+    bad.overlap_frames = 39;          /* two blocks + 5: 2 latents left, held as Geiru does */
+    REQUIRE(rad_h3::compute_geiru_plan(bad, &p, &err));
+    CHECK_EQ(p.v_hold, 2);
+    CHECK_EQ(p.v_dst0, 5);
+}
+
+/* The step's modulation groups: every row in exactly one group, each held row's group reading a
+ * cell at its own t_eff, audio cells first, and a base group that spans more than one stream (a
+ * reference pack's) split all the same. */
+TEST(geiru_mod_layout_gives_each_held_row_its_own_timestep_cell) {
+    const int32_t nt = 4, na = 6, F = 4, ppf = 3;
+    const int32_t a0 = nt, v0 = nt + 2 * na, rows = v0 + F * ppf;
+    const std::vector<float> vm = { 0.0f, 0.4f, 1.0f, 0.4f }, am = { 0.0f, 0.0f, 1.0f / 3.0f, 1.0f, 1.0f, 1.0f };
+    const float sv = 0.75f, sa = 0.5f;
+    auto check = [&](const std::vector<int32_t>& bb, const std::vector<int32_t>& bc, int32_t nb) {
+        rad_h3::H3GeiruModLayout L;
+        REQUIRE(rad_h3::build_geiru_mod_layout(bb.data(), (int32_t)bc.size(), bc.data(), nb, a0, na,
+                                               v0, F, ppf, vm.data(), am.data(), sv, sa,
+                                               rad_h3::kGeiruVideoPin, rad_h3::kGeiruAudioPin,
+                                               rad_h3::kGeiruMaxCells, 256, &L));
+        REQUIRE(L.has_extra);
+        REQUIRE_EQ(L.bound.size(), L.col.size() + 1);
+        CHECK_EQ(L.bound.front(), 0);
+        CHECK_EQ(L.bound.back(), rows);
+        /* Audio cells (md 2): t 0 -> pin 1, t 1/3 -> 1 - sa/3; video (md 0): 0 -> 0.999, 0.4. */
+        REQUIRE_EQ(L.n_extra_a, 2);
+        REQUIRE_EQ(L.extra_md.size(), (size_t)4);
+        CHECK_EQ(L.extra_md[0], 2); CHECK_EQ(L.extra_md[1], 2);
+        CHECK_EQ(L.extra_md[2], 0); CHECK_EQ(L.extra_md[3], 0);
+        auto cell_at = [&](int32_t r) {
+            for (size_t g = 0; g < L.col.size(); ++g)
+                if (r >= L.bound[g] && r < L.bound[g + 1]) return L.col[g];
+            return -1;
+        };
+        auto teff_at = [&](int32_t r) { return L.extra_teff[(size_t)(cell_at(r) - nb)]; };
+        for (int32_t ch = 0; ch < 2; ++ch)
+            for (int32_t t = 0; t < na; ++t) {
+                const int32_t r = a0 + ch * na + t;
+                if (am[(size_t)t] < 1.0f)
+                    CHECK_NEAR(teff_at(r), std::min(1.0f, 1.0f - am[(size_t)t] * sa), 1e-6f);
+                else
+                    CHECK(cell_at(r) < nb);
+            }
+        for (int32_t f = 0; f < F; ++f)
+            for (int32_t k = 0; k < ppf; ++k) {
+                const int32_t r = v0 + f * ppf + k;
+                if (vm[(size_t)f] < 1.0f)
+                    CHECK_NEAR(teff_at(r), std::min(0.999f, 1.0f - vm[(size_t)f] * sv), 1e-6f);
+                else
+                    CHECK(cell_at(r) < nb);
+            }
+        for (int32_t r = 0; r < nt; ++r) CHECK(cell_at(r) < nb);
+    };
+    check({ 0, nt, v0, rows }, { 0, 1, 2 }, 3);
+    /* A pack whose one group runs from a reference through the soundtrack. */
+    check({ 0, 2, v0, rows }, { 0, 3, 4 }, 5);
+    /* No held row: nothing extra. */
+    const std::vector<float> ones(8, 1.0f);
+    const std::vector<int32_t> bb = { 0, nt, v0, rows }, bc = { 0, 1, 2 };
+    rad_h3::H3GeiruModLayout L;
+    REQUIRE(rad_h3::build_geiru_mod_layout(bb.data(), 3, bc.data(), 3, a0, na, v0, F, ppf,
+                                           ones.data(), ones.data(), sv, sa, 0.999f, 1.0f, 16, 256,
+                                           &L));
+    CHECK(!L.has_extra);
+    /* Over the cells: refused. */
+    CHECK(!rad_h3::build_geiru_mod_layout(bb.data(), 3, bc.data(), 3, a0, na, v0, F, ppf,
+                                          vm.data(), am.data(), sv, sa, 0.999f, 1.0f, 5, 256, &L));
+}
+
+/* flow_mask_reimpose by mode: the video's held frames re-imposed at one sigma with res_multistep's
+ * estimate set to the clean latent, the soundtrack's channel-first rows each with its own step's
+ * mask, the clean rows put back, and the copy. */
+TEST(flow_mask_reimpose_blends_clean_and_eps_resets_x0_and_restores) {
+    T vclean(RAD_F32, { 6, 4 }), vx(RAD_F32, { 6, 4 }), veps(RAD_F32, { 6, 4 }), vx0(RAD_F32, { 6, 4 });
+    T vmask(RAD_F32, { 3 }), geom(RAD_I32, { RAD_VGEOM_N }), sig(RAD_F32, { 1 });
+    std::vector<float> c(24), e(24);
+    for (int i = 0; i < 24; ++i) { c[(size_t)i] = 10.0f + (float)i; e[(size_t)i] = (float)(i % 7) - 3.0f; }
+    vclean.f(c); veps.f(e);
+    vx.f(std::vector<float>(24, 99.0f)); vx0.f(std::vector<float>(24, 77.0f));
+    vmask.f({ 0.0f, 0.5f, 1.0f });
+    std::vector<int64_t> gv(RAD_VGEOM_N, 0);
+    gv[RAD_VGEOM_N_AUDIO] = 4;
+    gv[RAD_VGEOM_FIRST_CU + 1] = 2;   /* ppf: two rows a latent frame */
+    geom.n(gv);
+    sig.f({ 0.4f });
+    A av;
+    av.t(vclean).t(vx).t(veps).t(vmask).t(geom).t(sig).t(vx0)
+      .i("M", 6).i("n", 4).i("mode", 0).s("dtype", "f32");
+    CHECK_OK(run("flow_mask_reimpose", av));
+    for (int i = 0; i < 8; ++i) { CHECK_EQ(vx.at(i), c[(size_t)i]); CHECK_EQ(vx0.at(i), c[(size_t)i]); }
+    for (int i = 8; i < 16; ++i) {
+        CHECK_NEAR(vx.at(i), 0.8f * c[(size_t)i] + 0.2f * e[(size_t)i], 1e-4f);
+        CHECK_EQ(vx0.at(i), c[(size_t)i]);
+    }
+    for (int i = 16; i < 24; ++i) { CHECK_EQ(vx.at(i), 99.0f); CHECK_EQ(vx0.at(i), 77.0f); }
+    /* Without x0 (Euler) the estimate is not touched. */
+    vx0.f(std::vector<float>(24, 77.0f));
+    A ae;
+    ae.t(vclean).t(vx).t(veps).t(vmask).t(geom).t(sig).tnull()
+      .i("M", 6).i("n", 4).i("mode", 0).s("dtype", "f32");
+    CHECK_OK(run("flow_mask_reimpose", ae));
+    CHECK_EQ(vx0.at(0), 77.0f);
+    /* The restore: held rows clean, free rows untouched. */
+    vx.f(std::vector<float>(24, 5.0f));
+    A ar;
+    ar.t(vclean).t(vx).tnull().t(vmask).t(geom).tnull().tnull()
+      .i("M", 6).i("n", 4).i("mode", 3).s("dtype", "f32");
+    CHECK_OK(run("flow_mask_reimpose", ar));
+    for (int i = 0; i < 16; ++i) CHECK_EQ(vx.at(i), c[(size_t)i]);
+    for (int i = 16; i < 24; ++i) CHECK_EQ(vx.at(i), 5.0f);
+
+    /* The soundtrack: 2 channels of 4 steps, channel-first; step t of either channel reads
+     * amask[t] (r % n_audio). */
+    T ac(RAD_F32, { 8, 2 }), ax(RAD_F32, { 8, 2 }), aeps(RAD_F32, { 8, 2 }), am(RAD_F32, { 4 });
+    ac.f({ 1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3, -4, -5, -6, -7, -8 });
+    ax.f(std::vector<float>(16, 55.0f));
+    aeps.f(std::vector<float>(16, 0.0f));
+    am.f({ 0.0f, 0.5f, 1.0f, 1.0f });
+    T asg(RAD_F32, { 1 });
+    asg.f({ 0.5f });
+    A aa;
+    aa.t(ac).t(ax).t(aeps).t(am).t(geom).t(asg).tnull()
+      .i("M", 8).i("n", 2).i("mode", 1).s("dtype", "f32");
+    CHECK_OK(run("flow_mask_reimpose", aa));
+    CHECK_EQ(ax.at(0), 1.0f);  CHECK_EQ(ax.at(8), -1.0f);     /* step 0 of each channel */
+    CHECK_EQ(ax.at(2), 2.25f); CHECK_EQ(ax.at(10), -2.25f);   /* step 1: 0.75 clean */
+    CHECK_EQ(ax.at(4), 55.0f); CHECK_EQ(ax.at(12), 55.0f);    /* step 2 free */
+    /* mode 2 copies every row; a bad mode and a missing mask are refused. */
+    A cp;
+    cp.t(ac).t(ax).tnull().tnull().tnull().tnull().tnull()
+      .i("M", 8).i("n", 2).i("mode", 2).s("dtype", "f32");
+    CHECK_OK(run("flow_mask_reimpose", cp));
+    for (int i = 0; i < 16; ++i) CHECK_EQ(ax.at(i), ac.at(i));
+    A bm;
+    bm.t(ac).t(ax).tnull().tnull().tnull().tnull().tnull()
+      .i("M", 8).i("n", 2).i("mode", 5).s("dtype", "f32");
+    CHECK(run("flow_mask_reimpose", bm) != RAD_OK);
+    A nm;
+    nm.t(ac).t(ax).t(aeps).tnull().t(geom).t(asg).tnull()
+      .i("M", 8).i("n", 2).i("mode", 1).s("dtype", "f32");
+    CHECK(run("flow_mask_reimpose", nm) != RAD_OK);
+}
+
+/* The carry over a whole schedule, as the plugin issues it: the draw's noise kept as eps, the held
+ * rows put at the first sigma, a res_multistep step, the rows re-imposed at the next sigma (the
+ * estimate overwritten), and on the last step (next sigma 0) every held row is its clean latent
+ * again, whatever the velocity said; the free rows are the sampler's alone. */
+TEST(the_carry_keeps_held_rows_on_their_trajectory_and_lands_them_clean) {
+    const int64_t ppf = 2, F = 3, M = F * ppf, n = 4;
+    const std::vector<float> sigmas = { 1.0f, 0.6f, 0.25f, 0.0f };
+    T clean(RAD_F32, { M, n }), x(RAD_F32, { M, n }), eps(RAD_F32, { M, n }), x0(RAD_F32, { M, n });
+    T vel(RAD_F32, { M, n }), mask(RAD_F32, { F }), geom(RAD_I32, { RAD_VGEOM_N });
+    std::vector<float> cv((size_t)(M * n)), nv((size_t)(M * n)), vv((size_t)(M * n));
+    for (int64_t i = 0; i < M * n; ++i) {
+        cv[(size_t)i] = 0.1f * (float)i - 1.0f;
+        nv[(size_t)i] = std::sin(0.7f * (float)i);
+        vv[(size_t)i] = std::cos(0.3f * (float)i);
+    }
+    clean.f(cv); x.f(nv); vel.f(vv); x0.f(std::vector<float>((size_t)(M * n), 0.0f));
+    mask.f({ 0.0f, 0.4f, 1.0f });   /* locked, context noise, free */
+    std::vector<int64_t> gv(RAD_VGEOM_N, 0);
+    gv[RAD_VGEOM_FIRST_CU + 1] = ppf;
+    geom.n(gv);
+    auto reimpose = [&](float sg, bool with_x0) {
+        T s(RAD_F32, { 1 });
+        s.f({ sg });
+        A a;
+        a.t(clean).t(x).t(eps).t(mask).t(geom).t(s);
+        if (with_x0) a.t(x0); else a.tnull();
+        a.i("M", M).i("n", n).i("mode", 0).s("dtype", "f32");
+        return run("flow_mask_reimpose", a);
+    };
+    /* Step 0: eps = the draw, then the held rows at sigma 1. */
+    A cp;
+    cp.t(x).t(eps).tnull().tnull().tnull().tnull().tnull()
+      .i("M", M).i("n", n).i("mode", 2).s("dtype", "f32");
+    REQUIRE_OK(run("flow_mask_reimpose", cp));
+    REQUIRE_OK(reimpose(sigmas[0], false));
+    for (int64_t i = 0; i < ppf * n; ++i) CHECK_EQ(x.at(i), cv[(size_t)i]);
+    for (int64_t i = ppf * n; i < 2 * ppf * n; ++i)
+        CHECK_NEAR(x.at(i), 0.6f * cv[(size_t)i] + 0.4f * nv[(size_t)i], 1e-5f);
+    for (size_t k = 0; k + 1 < sigmas.size(); ++k) {
+        const float sg = sigmas[k], sgn = sigmas[k + 1], r = sgn / sg;
+        T ts(RAD_F32, { 1 }), tr(RAD_F32, { 1 }), h1(RAD_F32, { 1 }), h2(RAD_F32, { 1 }), od(RAD_F32, { 1 });
+        ts.f({ sg }); tr.f({ r }); h1.f({ 1.0f - r }); h2.f({ 0.0f }); od.f({ 1.0f });
+        A st;
+        st.t(vel).t(x0).t(ts).t(tr).t(h1).t(h2).t(od).t(x).i("M", M).i("n", n).s("dtype", "f32");
+        REQUIRE_OK(run("flow_res_multistep", st));
+        REQUIRE_OK(reimpose(sgn, true));
+        for (int64_t i = 0; i < 2 * ppf * n; ++i) {
+            const float m = mask.at(i / (ppf * n));
+            const float s = m * sgn;
+            CHECK_NEAR(x.at(i), s == 0.0f ? cv[(size_t)i] : (1.0f - s) * cv[(size_t)i] + s * nv[(size_t)i],
+                       1e-5f);
+            CHECK_EQ(x0.at(i), cv[(size_t)i]);
+        }
+    }
+    /* Landed: the held rows exactly clean; the free frame moved by the sampler alone. */
+    for (int64_t i = 0; i < 2 * ppf * n; ++i) CHECK_EQ(x.at(i), cv[(size_t)i]);
+    bool moved = false;
+    for (int64_t i = 2 * ppf * n; i < M * n; ++i) moved = moved || x.at(i) != nv[(size_t)i];
+    CHECK(moved);
+}
+
+/* The keystone lock as VLOAD, the steps and the restore issue it: the held latent the keystone
+ * covers is copied aside, the keystone loaded in its place and locked (mask 0) through the
+ * schedule, and after the last step the held latent is put back in the lane and the carry. */
+TEST(the_keystone_is_locked_through_sampling_and_the_real_latent_put_back) {
+    const int64_t ppf = 2, F = 3, M = F * ppf, n = 4;
+    T carry(RAD_F32, { M, n }), x(RAD_F32, { M, n }), eps(RAD_F32, { M, n }), orig(RAD_F32, { ppf, n });
+    T mask(RAD_F32, { F }), geom(RAD_I32, { RAD_VGEOM_N }), key(RAD_F32, { ppf, n });
+    std::vector<float> held((size_t)(M * n)), kv((size_t)(ppf * n));
+    for (int64_t i = 0; i < M * n; ++i) held[(size_t)i] = 1.0f + (float)i;
+    for (int64_t i = 0; i < ppf * n; ++i) kv[(size_t)i] = -50.0f - (float)i;
+    carry.f(held); key.f(kv); eps.f(std::vector<float>((size_t)(M * n), 3.0f));
+    x.f(std::vector<float>((size_t)(M * n), 9.0f));
+    mask.f({ 0.0f, 0.0f, 1.0f });
+    std::vector<int64_t> gv(RAD_VGEOM_N, 0);
+    gv[RAD_VGEOM_FIRST_CU + 1] = ppf;
+    geom.n(gv);
+    /* A view of latent 0's rows of a [M, n] tensor. */
+    auto rows0 = [&](T& t) {
+        RadTensor v = t.t;
+        v.shape[0] = ppf;
+        return v;
+    };
+    auto copy = [&](RadTensor from, RadTensor to) {
+        A a;
+        a.ts = { from, to, RadTensor{}, RadTensor{}, RadTensor{}, RadTensor{}, RadTensor{} };
+        a.i("M", ppf).i("n", n).i("mode", 2).s("dtype", "f32");
+        return run("flow_mask_reimpose", a);
+    };
+    /* VLOAD: aside, then the keystone in. */
+    REQUIRE_OK(copy(rows0(carry), orig.t));
+    REQUIRE_OK(copy(key.t, rows0(carry)));
+    /* The steps' re-impose, the last at sigma 0. */
+    for (const float sg : { 0.8f, 0.3f, 0.0f }) {
+        T s(RAD_F32, { 1 });
+        s.f({ sg });
+        A a;
+        a.t(carry).t(x).t(eps).t(mask).t(geom).t(s).tnull()
+         .i("M", M).i("n", n).i("mode", 0).s("dtype", "f32");
+        REQUIRE_OK(run("flow_mask_reimpose", a));
+        for (int64_t i = 0; i < ppf * n; ++i) CHECK_EQ(x.at(i), kv[(size_t)i]);
+    }
+    /* The restore after the last step: the carry and the lane. */
+    REQUIRE_OK(copy(orig.t, rows0(carry)));
+    REQUIRE_OK(copy(orig.t, rows0(x)));
+    for (int64_t i = 0; i < 2 * ppf * n; ++i) CHECK_EQ(x.at(i), held[(size_t)i]);
+    for (int64_t i = 2 * ppf * n; i < M * n; ++i) CHECK_EQ(x.at(i), 9.0f);
+}
+

@@ -1285,3 +1285,73 @@ extern "C" int gen_rad_flow_unipc_step(const RadArgs* a, RadStream s) {
                         negative_ld, total);
     });
 }
+
+__global__ __launch_bounds__(kT) void flow_mask_reimpose_kernel(
+    const float* __restrict__ clean, const float* __restrict__ eps,
+    const float* __restrict__ mask, const int* __restrict__ geom,
+    const float* __restrict__ sigma, float* __restrict__ x, float* __restrict__ x0,
+    int64_t rows, int n, int mode, int64_t cld, int64_t eld, int64_t xld, int64_t x0ld,
+    int mask_len)
+{
+    const int64_t id = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (id >= rows * n) return;
+    const int64_t r = id / n;
+    const int c = (int)(id % n);
+    if (mode == 2) {
+        x[r * xld + c] = clean[r * cld + c];
+        return;
+    }
+    const bool is_audio = (mode == 1 || mode == 4);
+    const bool restore_only = (mode == 3 || mode == 4);
+    const int group = is_audio ? geom[4] : geom[36];
+    if (group <= 0) return;
+    const int64_t midx = is_audio ? (r % group) : (r / group);
+    if (midx < 0 || midx >= mask_len) return;
+    const float m = mask[midx];
+    if (!(m < 1.0f)) return;
+    const float cl = clean[r * cld + c];
+    const float s = restore_only ? 0.0f : (m * sigma[0]);
+    const float val = (s == 0.0f) ? cl : ((1.0f - s) * cl + s * eps[r * eld + c]);
+    x[r * xld + c] = val;
+    if (x0 && !restore_only) x0[r * x0ld + c] = cl;
+}
+
+extern "C" int gen_rad_flow_mask_reimpose(const RadArgs* a, RadStream s) {
+    const RadTensor *clean = gen_opt(a, 0), *x = gen_opt(a, 1);
+    const RadTensor *eps = gen_opt(a, 2), *mask = gen_opt(a, 3);
+    const RadTensor *geom = gen_opt(a, 4), *sg = gen_opt(a, 5), *x0 = gen_opt(a, 6);
+    if (!clean || !x) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(clean) || !is_f32(x) || (eps && !is_f32(eps)) || (mask && !is_f32(mask)) ||
+        (geom && !is_i32(geom)) || (sg && !is_f32(sg)) || (x0 && !is_f32(x0)))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), mode = gen_geti_or(a, "mode", 0);
+    if (n <= 0 || mode < 0 || mode > 4) return GEN_NO(RAD_E_SHAPE);
+    long long r_cl = 0, r_x = 0, r_ep = 0, r_x0 = 0;
+    const long long cld = gen_rows_pitch(clean, n, &r_cl);
+    const long long xld = gen_rows_pitch(x, n, &r_x);
+    const long long eld = eps ? gen_rows_pitch(eps, n, &r_ep) : 0;
+    const long long x0ld = x0 ? gen_rows_pitch(x0, n, &r_x0) : 0;
+    if (cld < 0 || xld < 0 || (eps && eld < 0) || (x0 && x0ld < 0) ||
+        (mask && !gen_contig(mask)) || (geom && !gen_contig(geom)) || (sg && !gen_contig(sg)))
+        return GEN_NO(RAD_E_STRIDE);
+    if (r_x <= 0 || r_cl < r_x) return GEN_NO(RAD_E_SHAPE);
+    const bool is_audio = (mode == 1 || mode == 4);
+    const bool restore_only = (mode == 3 || mode == 4);
+    if (mode != 2) {
+        if (!mask || !geom) return GEN_NO(RAD_E_INVAL);
+        if (gen_numel(geom) < (is_audio ? 5 : 37)) return GEN_NO(RAD_E_SHAPE);
+        if (!restore_only && (!eps || !sg || r_ep < r_x || gen_numel(sg) < 1))
+            return GEN_NO(RAD_E_INVAL);
+        if (x0 && !restore_only && r_x0 < r_x) return GEN_NO(RAD_E_SHAPE);
+    }
+    const int64_t total = r_x * n;
+    return gen_emit(s, flow_mask_reimpose_kernel, dim3(blocks_for(total)), dim3(kT), 0,
+                    (const float*)clean->data,
+                    eps ? (const float*)eps->data : nullptr,
+                    mask ? (const float*)mask->data : nullptr,
+                    geom ? (const int*)geom->data : nullptr,
+                    sg ? (const float*)sg->data : nullptr,
+                    (float*)x->data, x0 ? (float*)x0->data : nullptr,
+                    (int64_t)r_x, (int)n, (int)mode, (int64_t)cld, (int64_t)eld,
+                    (int64_t)xld, (int64_t)x0ld, mask ? (int)gen_numel(mask) : 0);
+}

@@ -113,6 +113,7 @@ int gen_rad_rms_mod_quant_i8(const RadArgs* a, RadStream stream);
 int gen_rad_rms_mod_had_quant_i8g(const RadArgs* a, RadStream stream);
 int gen_rad_flow_x0_step(const RadArgs* a, RadStream stream);
 int gen_rad_flow_res_multistep(const RadArgs* a, RadStream stream);
+int gen_rad_flow_mask_reimpose(const RadArgs* a, RadStream stream);
 int gen_rad_patch_unfold(const RadArgs* a, RadStream stream);
 int gen_rad_vtile_gather(const RadArgs* a, RadStream stream);
 int gen_rad_vtile_stitch(const RadArgs* a, RadStream stream);

@@ -947,11 +947,6 @@ static const RadOperandSpec oFlowMaskReimpose[] = {
     OPD("clean"), INOUT("x"), OPD_O("eps"), OPD_O("mask"), OPD_O("geom"), OPD_O("sigma"),
     INOUT_O("x0")
 };
-static const RadParamSpec pFlowMaskReimpose[] = { P_INT("M"), P_INT("n"), P_INTO("mode"),
-                                                  P_STR("dtype") };
-static const RadOperandSpec oFlowMaskReimpose[] = { OPD("clean"), INOUT("x"), OPD_O("eps"),
-                                                    OPD_O("mask"), OPD_O("geom"), OPD_O("sigma"),
-                                                    INOUT_O("x0") };
 static const RadOperandSpec oFlowRM[] = { OPD("v"), INOUT("x0"), OPD("sigma"), OPD("r"),
                                           OPD("hb1"), OPD("hb2"), OPD("order"), INOUT("x") };
 static const RadParamSpec pTimestep[] = { P_INT("M"), P_INT("n"), P_F64("scale"),
@@ -1951,9 +1946,6 @@ static const RadOpSchema kSchemas[] = {
 { "flow_mask_reimpose", ARR(pFlowMaskReimpose), ARR(oFlowMaskReimpose),
   "Geiru carry: held rows set to (1 - m sigma) clean + m sigma eps, or restored to clean; libref's "
   "scalar f32 steps bit for bit." },
-{ "flow_mask_reimpose", ARR(pFlowMaskReimpose), ARR(oFlowMaskReimpose),
-  "a flow sampler's held rows (latent carry) in place: copy, re-impose (1 - m sigma) clean + "
-  "m sigma eps on rows with mask m < 1 and reset x0, or put clean back; bit for bit libref's." },
 { "patch_unfold", ARR(pPatchUnfold), ARR(oPatchUnfold),
   "patch rows to denormalised voxel rows, f32(f32(x * mul) + add), bit for bit libref's." },
 { "vtile_gather", ARR(pVtileGather), ARR(oVtileGather),
@@ -2950,8 +2942,6 @@ SIMPLE("avx_flow_mask_reimpose", "flow_mask_reimpose", "elem",
        "masked flow re-imposition and clean restore", DT_FLOAT, L(flow_mask_reimpose)),
 SIMPLE("avx_flow_res_multistep", "flow_res_multistep", "elem",
        "a second-order sampler step on the clean estimate", DT_FLOAT, L(flow_res_multistep)),
-SIMPLE("avx_flow_mask_reimpose", "flow_mask_reimpose", "elem",
-       "masked flow re-imposition and clean restore", DT_FLOAT, L(flow_mask_reimpose)),
 SIMPLE("avx_patch_unfold", "patch_unfold", "elem", "patch rows to denormalised voxel rows",
        DT_FLOAT, L(patch_unfold)),
 SIMPLE("avx_vtile_gather", "vtile_gather", "elem", "a video decoder's tiles out of the latent",

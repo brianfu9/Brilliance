@@ -1913,6 +1913,7 @@ bf16 tensor and keeps f32 where it computes in f32; the libref function says whi
 | `rms_mod_had_quant_i8g` | `M`(range) `n` `eps`:f64 `group` `gated` `dtype` `wadd`:f64/opt `norm_once`/opt `norm`/opt | `y`?, `g`?, `s`, `w`w?, `cu_seqlens`, `x`:inout → `q`, `scale`, `z`?, `colmap`? |
 | `flow_x0_step` | `M`(range) `n` `dtype` | `v`, `t`, `sigma`, `sigma_next`, `x`:inout |
 | `flow_res_multistep` | `M`(range) `n` `dtype` | `v`, `x0`:inout, `sigma`, `r`, `hb1`, `hb2`, `order`, `x`:inout |
+| `flow_mask_reimpose` | `M`(range) `n` `mode`/opt `dtype` | `clean`, `x`:inout, `eps`?, `mask`?, `geom`?, `sigma`?, `x0`:inout? |
 | `patch_unfold` | `M`(range) `C` `pt` `ph` `pw` `mul` `add` `dtype` | `x`, `geom` → `y` |
 | `vtile_gather` | `M`(range) `n` `tile` `overlap` `frames` `period` `n_reg` `dtype` | `x`, `reg`w, `geom` → `y` |
 | `vtile_stitch` | `M`(range) `tile` `overlap` `scale` `pt` `skip` `keep` `blend` `period` `mean` `std` | `x`, `geom`, `prev`:inout → `y` |
@@ -1962,6 +1963,26 @@ reads its entry's rows of `s` and `g`.
   Euler step `x = f32(f32(r x) + f32(f32(1 - r) d))`, which a step with no previous estimate on its
   grid takes (core/gen/video_driver.cpp's `stage_sched` has the coefficients, `hb1 + hb2 = 1 - r`).
   `sigma`, `r`, `hb1`, `hb2` and `order` are one f32 value each; `v` f32 or bf16.
+- `flow_mask_reimpose` keeps MiniMax-H3's held rows (the Geiru latent carry) on their own
+  trajectory, in place, f32. Mode 2 copies, `x = clean`, on every row (`eps`, `mask`, `geom`,
+  `sigma`, `x0` absent). Modes 0 (video) and 1 (soundtrack) read row `r`'s mask `m` at `r / geom[36]`
+  (the patch rows of a latent frame) and at `r % geom[4]` (channel-first `[2 n_audio, 32]`, so both
+  channels of a step share it); on a row with `m < 1`, `s = f32(m sigma)` and
+  `x = f32(f32((1 - s) clean) + f32(s eps))` (`x = clean` when `s` is 0), and with `x0` given
+  (res_multistep) `x0 = clean`. Rows with `m >= 1` are not touched. Modes 3 and 4 are 0 and 1 with
+  `x = clean` and no `eps`, `sigma` or `x0`.
+
+  **The Geiru carry and its masks** (`arch/minimaxh3/rad_h3_latent_io.h`). A held row with mask
+  `m` is told the timestep `t_eff = min(pin, 1 - m sigma)` (sigma runs 1 → 0, `t = 1 - sigma`; the
+  pin is 0.999 for video, 1.0 for the soundtrack, as a reference keyframe's) and after the first
+  draw and after every step is re-imposed at that step's next sigma (0 on the last step, which
+  lands it on its clean latent). Each distinct (modality, `t_eff`) of a step needs its own
+  modulation cell, and a step's table (`dit.gmod`) holds 16 cells, about 3.08 MiB each on H3. So
+  every mask is quantized once, when the request is planned, to `round(m K) / K`: K = 5 for video,
+  3 for the soundtrack; 0 locks a row clean, 1 frees it (it is not held), and the levels between
+  are partial. That is at most 5 + 3 extra cells beside at most 8 base cells (3 without
+  references), and the same quantized mask drives the timestep and the re-impose. A request whose
+  references and mask levels would still need more than 16 cells is refused at submit (400).
 
 **The decoder** runs over a request's latent geometry, which `geom`, i32 on the device, carries
 (the parameters are fixed at declare). `mul`, `add`, `mean` and `std` are space-separated lists

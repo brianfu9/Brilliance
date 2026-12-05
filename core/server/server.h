@@ -456,6 +456,7 @@ private:
     HttpResponse handle_video_get(const HttpRequest& req);
     HttpResponse handle_video_delete(const HttpRequest& req);
     HttpResponse handle_video_content(const HttpRequest& req);
+    HttpResponse handle_video_latent(const HttpRequest& req);
     /* A job's thread: the ticket's events into progress and an MP4 file. */
     void video_work(std::shared_ptr<VideoJob> j);
     /* Drops expired and surplus finished jobs; under videos_m_. */
@@ -470,6 +471,7 @@ private:
     static json video_json(const VideoJob& j);
     /* A finished or running job's file: *res, or false with *err. */
     static bool video_content(const VideoJob& j, const HttpRequest& req, HttpResponse* res, ApiError* err);
+    static bool video_latent(const VideoJob& j, const HttpRequest& req, HttpResponse* res, ApiError* err);
     static HttpResponse video_deleted(const std::string& id);
 
     /* ------------------------------------------------------------------ speech_stream.cpp */

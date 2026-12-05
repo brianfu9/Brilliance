@@ -4099,6 +4099,20 @@ int ref_flow_res_multistep_shape(const RadParam* p, int n_p, int operand, RadOpd
     o.t(F, { M, n });                                         /* x, INOUT */
     return o.finish("flow_res_multistep", operand, out);
 }
+int ref_flow_mask_reimpose_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t F = (uint32_t)RAD_F32;
+    Opd o;
+    o.t(act_dt(p, n_p), { M, n });                            /* clean */
+    o.t(act_dt(p, n_p), { M, n });                            /* x, INOUT */
+    o.t(act_dt(p, n_p), { M, n });                            /* eps */
+    o.t_fill(F, { M }, (uint32_t)RAD_FILL_SIGMOID, 0);        /* mask */
+    o.t_idx({ RAD_VGEOM_N }, 1, 1, 0);                        /* geom */
+    o.t_fill(F, { 1 }, (uint32_t)RAD_FILL_SIGMOID, 0);        /* sigma */
+    o.t(act_dt(p, n_p), { M, n });                            /* x0, INOUT */
+    return o.finish("flow_mask_reimpose", operand, out);
+}
 int ref_gate_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const uint32_t D = act_dt(p, n_p);

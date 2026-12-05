@@ -4681,6 +4681,25 @@ curl -s http://localhost:8000/v1/videos -H 'Content-Type: application/json' -d '
   "prompt": "...", "size": "1344x768", "seed": 7, "latent_upscale": 2}'
 ```
 
+**Latent carry (Geiru Context Suite).** A longer video is a chain of shots that share frames.
+**`save_latent: true`** keeps a shot's denoised latent: the finished video names it (`latent_id`),
+and `GET /v1/videos/{id}/latent` serves it as an `.h3lat` file (also after the model has closed;
+under `media_out` it is written to `latents/{id}.h3lat`). The next shot takes it as a multipart
+part **`prev_latent`** or by id as **`prev_latent_job`**, at the same size, and holds its tail at
+its own start: **`overlap_frames`** (aligned down to 17 n + 5 frames), **`drop_first`** /
+**`drop_last`** (whole 17-frame blocks off the window's ends), **`hold_audio`** (default on; the
+soundtrack over the whole overlap less **`audio_drop_last`** frames, its last
+**`audio_feather_ticks`** 40 Hz steps eased back in). **`context_noise_strength`** (0 to 1, with
+**`context_noise_fade`** `linear`, `ease` or `none` and **`context_noise_skip_first`**, default on)
+gives the held latents part of each step's noise, most at the start of the held context and none
+at the join. **`keystone_latent`** / **`keystone_latent_job`** locks that clip's latent 0 into this
+shot's latent 0 (**`keystone_placement`**: `frame0`, `first_held`, `last_held`, a latent index or
+`none`), and the real held latent 0 is put back before decoding. **`degradation_protection`**
+(default on) switches context noise and the keystone. The held context and the keystone may span
+at most 17 latents (56 frames). A latent cannot be combined with `latent_upscale` above 1, and
+keystone attention (`keystone_balance` above 1, `keystone_blocks`, `keystone_take_from`) is not in
+this build: each is a 400.
+
 On two R9700s (`tp: 2`, 300 W) a 5.17 s clip at 1344x768 takes about 68 s with FastH3 and about
 8.8 minutes with MiniMax-H3's default 50 steps. Both attentions run their scores in int8 and
 P.V in fp8 (docs/ARCHITECTURES.md); a step's cost grows with the square of the rows, so a longer

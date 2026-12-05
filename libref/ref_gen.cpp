@@ -517,6 +517,66 @@ int ref_flow_res_multistep(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ flow_mask_reimpose */
+/* Re-imposes held/masked rows in place for Geiru context carry:
+ * mode 0 = video re-impose (mask_idx = r / ppf), mode 1 = audio re-impose (mask_idx = r % n_audio),
+ * mode 2 = unconditional copy (x = clean), mode 3 = video clean restore, mode 4 = audio clean restore. */
+int ref_flow_mask_reimpose(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *clean = &a->t[0], *x = &a->t[1];
+    const RadTensor *eps = t_in(a, 2), *mask = t_in(a, 3), *geom = t_in(a, 4), *sg = t_in(a, 5);
+    const RadTensor* x0 = t_in(a, 6);
+    const int64_t n = p_int(a, "n", 0), mode = p_int(a, "mode", 0);
+    if (n <= 0 || mode < 0 || mode > 4) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(x, n);
+    if (rows <= 0 || rows_of(clean, n) < rows) return RAD_E_SHAPE;
+    const int64_t cs = laststride(clean), xs = laststride(x);
+
+    if (mode == 2) {
+        REF_PAR_FOR(rows * n)
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t cb = rowoff(clean, r, n), xb = rowoff(x, r, n);
+            for (int64_t c = 0; c < n; ++c) stt(x, xb + c * xs, ldt(clean, cb + c * cs));
+        }
+        return RAD_OK;
+    }
+
+    const bool is_audio = (mode == 1 || mode == 4);
+    const bool restore_only = (mode == 3 || mode == 4);
+    if (!mask || !geom) return RAD_E_INVAL;
+    if (!restore_only && (!eps || !sg || rows_of(eps, n) < rows || numel(sg) < 1))
+        return RAD_E_INVAL;
+    if (x0 && !restore_only && rows_of(x0, n) < rows) return RAD_E_SHAPE;
+    if (numel(geom) < (is_audio ? 5 : 37)) return RAD_E_SHAPE;
+    const int64_t group = is_audio
+        ? ld_int(geom->dtype, geom->data, offlin(geom, 4))   /* RAD_VGEOM_N_AUDIO */
+        : ld_int(geom->dtype, geom->data, offlin(geom, 36)); /* RAD_VGEOM_FIRST_CU + 1 = ppf */
+    if (group <= 0) return RAD_E_SHAPE;
+    const int64_t m_len = numel(mask);
+    const float sig = restore_only ? 0.0f : ldt(sg, offlin(sg, 0));
+    const int64_t es = eps ? laststride(eps) : 1;
+    const int64_t x0s = x0 ? laststride(x0) : 1;
+
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t midx = is_audio ? (r % group) : (r / group);
+        if (midx < 0 || midx >= m_len) continue;
+        const float m = ldt(mask, offlin(mask, midx));
+        if (!(m < 1.0f)) continue;
+        const int64_t cb = rowoff(clean, r, n), xb = rowoff(x, r, n);
+        const int64_t eb = eps ? rowoff(eps, r, n) : 0;
+        const int64_t ob = x0 ? rowoff(x0, r, n) : 0;
+        const float s = restore_only ? 0.0f : (m * sig);
+        for (int64_t c = 0; c < n; ++c) {
+            const float cl = ldt(clean, cb + c * cs);
+            const float val = (s == 0.0f) ? cl : ((1.0f - s) * cl + s * ldt(eps, eb + c * es));
+            stt(x, xb + c * xs, val);
+            if (x0 && !restore_only) stt(x0, ob + c * x0s, cl);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ kd_input, kd_step */
 /* A k-diffusion sampler over a discrete-time (VP-trained) denoiser, run in the variance-exploding
  * form x = x0 + sigma eps: the lane holds x in f32, the model reads c_in x with

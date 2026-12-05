@@ -195,7 +195,7 @@ constexpr int64_t kAlign = 256;
 
 /* The segment boundaries a step with references may have: text, keyframes, a segment or two a
  * reference at nine pictures, three videos and three soundtracks, the two latents, the end. */
-constexpr int64_t kSegCap = 64;
+constexpr int64_t kSegCap = 256;
 /* An encode pass's geometry, rad_arch_encode_geom's int32s at most. */
 constexpr int64_t kEncGeomCap = 32;
 
@@ -209,6 +209,18 @@ int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
     /* A schedule's steps: a request's, at most max_steps, plus the refinement rungs an upscaling
      * request appends after them (video_schedule). */
     const int64_t sched_cap = (int64_t)d.max_steps + std::max<int32_t>(d.n_refine_rungs, 0);
+    const bool has_lat = d.latent_out != RAD_NULL_HANDLE;
+    const int64_t max_vf = d.latents_per_chunk * d.max_chunks + std::max<int64_t>(0, d.latents_tail);
+    const int64_t max_la = (d.latent_scale > 0 && d.patch > 0)
+        ? (d.max_area / (d.latent_scale * d.latent_scale)) / (d.patch * d.patch)
+        : 0;
+    const int64_t max_vr = std::max<int64_t>(0, max_vf * max_la);
+    const int64_t max_af = d.audio_channels > 0
+        ? ((d.frames_per_chunk * d.max_chunks + std::max<int64_t>(0, d.frames_tail)) *
+               d.fps_den * d.audio_rate) / std::max<int64_t>(1, d.fps_num) + 16
+        : 0;
+    const int64_t max_ar = (d.audio_streams > 0 ? d.audio_streams : d.audio_channels) * max_af;
+    const int64_t max_geiru = d.max_geiru_cells > 0 ? d.max_geiru_cells : rad_h3::kGeiruMaxCells;
     const int64_t want[] = {
         prompts * d.max_text * 4,   /* R_TOK */
         prompts * d.max_text * 4,   /* R_POS */
@@ -222,7 +234,7 @@ int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
         4,                       /* R_LANE */
         4,                       /* R_FIRST */
         kSegCap * 4,             /* R_SEG */
-        2 * kSegCap * 4,         /* R_MOD: the boundaries, then a cell a group */
+        3 * kSegCap * 4,         /* R_MOD: boundaries, cells, then segments */
         4 * 4,                   /* R_LAT */
         4,                       /* R_UP */
         d.max_text * 4,          /* R_MMROW: a row a placeholder token */
@@ -234,6 +246,14 @@ int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
         kEncGeomCap * 4,         /* R_ENCG */
         d.image_cond ? d.max_area * 3 * 2 : 0,   /* R_IMG: a first frame, bf16 */
         8 * 4,                   /* R_GUIDE */
+        /* R_PREV_VLAT: the held latents, at most the carry's window */
+        has_lat ? (int64_t)rad_h3::kGeiruMaxHeldLatents * max_la * rad_h3::kH3PatchVals * 2 : 0,
+        has_lat ? max_ar * rad_h3::kH3AudioC * 2 : 0,    /* R_PREV_ALAT */
+        has_lat ? max_la * rad_h3::kH3PatchVals * 2 : 0, /* R_KEY_VLAT */
+        has_lat ? max_vf * 4 : 0,                        /* R_VMASK */
+        has_lat ? max_af * 4 : 0,                        /* R_AMASK */
+        has_lat ? max_geiru * 4 : 0,                     /* R_GEIRU_TEFF */
+        has_lat ? max_geiru * 4 : 0,                     /* R_GEIRU_MD */
     };
     int64_t off = 0;
     for (int r = 0; r < n; ++r) {
@@ -316,7 +336,28 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     if (audio_bytes_ > 0)
         audio_host_ = static_cast<float*>(rad_dev_alloc(audio_bytes_, RAD_MEM_HOST_PINNED));
     duration_host_ = static_cast<float*>(rad_dev_alloc(64, RAD_MEM_HOST_PINNED));
-    if (!host_ || !frames_host_ || (audio_bytes_ > 0 && !audio_host_) || !duration_host_) {
+    if (decl_.latent_out != RAD_NULL_HANDLE) {
+        const int64_t max_vf = decl_.latents_per_chunk * decl_.max_chunks +
+                               std::max<int64_t>(0, decl_.latents_tail);
+        const int64_t max_la = (decl_.latent_scale > 0 && decl_.patch > 0)
+            ? (decl_.max_area / (decl_.latent_scale * decl_.latent_scale)) /
+                  (decl_.patch * decl_.patch)
+            : 0;
+        const int64_t max_af = decl_.audio_channels > 0
+            ? ((decl_.frames_per_chunk * decl_.max_chunks +
+                std::max<int64_t>(0, decl_.frames_tail)) *
+                   decl_.fps_den * decl_.audio_rate) /
+                  std::max<int64_t>(1, decl_.fps_num) + 16
+            : 0;
+        const int64_t max_ar =
+            (decl_.audio_streams > 0 ? decl_.audio_streams : decl_.audio_channels) * max_af;
+        latent_bytes_ = align_up(
+            (max_vf * max_la * rad_h3::kH3PatchVals + max_ar * rad_h3::kH3AudioC) * 2, 64);
+        if (latent_bytes_ > 0)
+            latent_host_ = static_cast<uint16_t*>(rad_dev_alloc(latent_bytes_, RAD_MEM_HOST_PINNED));
+    }
+    if (!host_ || !frames_host_ || (audio_bytes_ > 0 && !audio_host_) || !duration_host_ ||
+        (latent_bytes_ > 0 && !latent_host_)) {
         RAD_ERR("video generator: no pinned host memory for the pass staging and outputs (%lld + "
                 "%lld + %lld bytes)", (long long)bytes_, (long long)frames_bytes_,
                 (long long)audio_bytes_);
@@ -353,10 +394,13 @@ void VideoDriver::fini() {
     if (frames_host_) rad_dev_free(frames_host_, RAD_MEM_HOST_PINNED);
     if (audio_host_) rad_dev_free(audio_host_, RAD_MEM_HOST_PINNED);
     if (duration_host_) rad_dev_free(duration_host_, RAD_MEM_HOST_PINNED);
+    if (latent_host_) rad_dev_free(latent_host_, RAD_MEM_HOST_PINNED);
     duration_host_ = nullptr;
+    latent_host_ = nullptr;
     host_ = nullptr;
     frames_host_ = nullptr;
     audio_host_ = nullptr;
+    latent_bytes_ = 0;
 }
 
 /* ================================================================== requests */
@@ -685,6 +729,81 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
             return no("the first frame is not " + std::to_string(first_w) + "x" +
                       std::to_string(first_h) + " RGB");
     }
+    /* ---- Geiru carry (rad_h3_latent_io.h): a saved latent, the previous clip's held tail, the
+     * keystone lock. */
+    const bool geiru = !r.prev_latent_bytes.empty() || !r.keystone_latent_bytes.empty();
+    if ((r.save_latent || geiru) && d.latent_out == RAD_NULL_HANDLE)
+        return no("this model does not save or carry latents (save_latent, prev_latent, "
+                  "keystone_latent)");
+    j.save_latent = r.save_latent;
+    j.has_prev_latent = j.has_keystone_latent = false;
+    j.geiru_plan = rad_h3::H3GeiruPlan{};
+    if (geiru) {
+        if (r.upscale > 1.0)
+            return no("prev_latent and keystone_latent cannot be combined with latent_upscale > 1");
+        if (d.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC)
+            return no("this model's UniPC schedule cannot carry latents");
+        std::string gerr;
+        if (!r.prev_latent_bytes.empty()) {
+            if (!rad_h3::decode_h3_latent(r.prev_latent_bytes.data(), r.prev_latent_bytes.size(),
+                                          &j.prev_latent, &gerr))
+                return no("prev_latent is not an .h3lat file: " + gerr);
+            j.has_prev_latent = true;
+        }
+        if (!r.keystone_latent_bytes.empty()) {
+            if (!rad_h3::decode_h3_latent(r.keystone_latent_bytes.data(),
+                                          r.keystone_latent_bytes.size(), &j.keystone_latent, &gerr))
+                return no("keystone_latent is not an .h3lat file: " + gerr);
+            j.has_keystone_latent = true;
+        }
+        j.ppf = d.patch > 0 ? (int32_t)((s.lat_h / d.patch) * (s.lat_w / d.patch)) : 0;
+        j.fps = (int32_t)(d.fps_num / std::max<int64_t>(1, d.fps_den));
+        rad_h3::H3GeiruInput gi;
+        gi.has_prev = j.has_prev_latent;
+        if (j.has_prev_latent) {
+            gi.prev_video_latents = (int32_t)j.prev_latent.hdr.video_latents;
+            gi.prev_audio_steps = (int32_t)j.prev_latent.hdr.audio_steps;
+            gi.prev_ppf = (int32_t)j.prev_latent.hdr.ppf;
+        }
+        gi.has_keystone = j.has_keystone_latent;
+        if (j.has_keystone_latent) {
+            gi.keystone_video_latents = (int32_t)j.keystone_latent.hdr.video_latents;
+            gi.keystone_ppf = (int32_t)j.keystone_latent.hdr.ppf;
+        }
+        gi.cur_video_latents = s.lat_frames;
+        gi.cur_audio_steps = s.n_audio;
+        gi.cur_ppf = j.ppf;
+        gi.fps = j.fps > 0 ? j.fps : 24;
+        gi.overlap_frames = r.overlap_frames;
+        gi.drop_last = r.drop_last;
+        gi.drop_first = r.drop_first;
+        gi.hold_audio = r.hold_audio && d.audio_channels > 0 ? 1 : 0;
+        gi.audio_drop_last = r.audio_drop_last;
+        gi.audio_feather_ticks = r.audio_feather_ticks;
+        gi.degradation_protection = r.degradation_protection ? 1 : 0;
+        gi.context_noise_strength = r.context_noise_strength;
+        gi.context_noise_fade = r.context_noise_fade;
+        gi.context_noise_skip_first = r.context_noise_skip_first ? 1 : 0;
+        gi.keystone_placement = r.keystone_placement;
+        j.geiru_in = gi;
+        if (!rad_h3::compute_geiru_plan(gi, &j.geiru_plan, &gerr)) return no(gerr);
+        /* The step's modulation table: the base cells, then one a held mask level. */
+        int32_t base_cells = 3;
+        if (j.pack.rows > 0) {
+            const size_t ng = (j.pack.mod.size() - 1) / 2;
+            base_cells = 1 + *std::max_element(j.pack.mod.begin() + (std::ptrdiff_t)(ng + 1),
+                                               j.pack.mod.end());
+        }
+        const int32_t max_cells = d.max_geiru_cells > 0 ? d.max_geiru_cells
+                                                        : rad_h3::kGeiruMaxCells;
+        const int32_t need = base_cells + j.geiru_plan.v_levels + j.geiru_plan.a_levels;
+        if (need > max_cells)
+            return no("the references (" + std::to_string(base_cells) + " modulations) and the "
+                      "held latents' mask levels (" + std::to_string(j.geiru_plan.v_levels) +
+                      " video, " + std::to_string(j.geiru_plan.a_levels) + " audio) need " +
+                      std::to_string(need) + " modulation cells and this model holds " +
+                      std::to_string(max_cells) + "; use fewer references or no context noise");
+    }
     j.n_chunks = chunks;
     j.n_samples = d.audio_channels > 0 ? (int64_t)s.n_audio * (d.sample_rate / d.audio_rate) : 0;
     VideoTicket& t = *r.ticket;
@@ -975,6 +1094,24 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         V.guidance = dptr<float>(ri, R_GUIDE);
         V.has_image = !j.req->image.empty();
         V.decoder = j.req->decoder;
+        /* Geiru: bit 0 the previous clip's video held, 1 its soundtrack, 3 the keystone lock,
+         * 4 the keystone covers a held latent (kept and put back), 6 the latent saved. Bit 2 (the
+         * keystone attention's) stays 0 in this build, as do the keystone attention fields. */
+        if (j.has_prev_latent || j.has_keystone_latent || j.save_latent) {
+            const rad_h3::H3GeiruPlan& gp = j.geiru_plan;
+            int32_t gflags = 0;
+            if (j.has_prev_latent && gp.v_hold > 0) gflags |= 1;
+            if (j.has_prev_latent && gp.a_hold > 0) gflags |= 2;
+            if (gp.keystone_active) gflags |= 8;
+            if (gp.keystone_active && gp.save_key_orig) gflags |= 16;
+            if (j.save_latent) gflags |= 64;
+            V.geiru_flags = gflags;
+            V.v_hold_latents = gp.v_hold;
+            V.v_dst0 = gp.v_dst0;
+            V.a_hold_steps = gp.a_hold;
+            V.a_dst0 = gp.a_dst0;
+            V.keystone_dst_idx = gp.keystone_dst_idx;
+        }
         B.vgen_b = &V;
     }
 }
@@ -998,10 +1135,11 @@ const RadBatch* VideoDriver::next(int step) {
     }
     admit_locked();
 
-    /* 1. The decodes of a denoised lane: the soundtrack, then the chunks in order. */
+    /* 1. The decodes of a denoised lane: optional VSAVE first, then soundtrack and chunks. */
     for (auto& jp : jobs_) {
         Job& j = *jp;
         if (!j.admitted || j.failed || j.step < j.sched.steps) continue;
+        if (j.save_latent && !j.vsave_done) return build_vsave(j, step);
         if (decl_.audio_channels > 0 && !j.audio_done) return build_audio(j, step);
         if (j.chunk < j.n_chunks) return build_chunk(j, step);
     }
@@ -1023,6 +1161,8 @@ const RadBatch* VideoDriver::next(int step) {
         if (!j.admitted || j.failed || !j.cond_done || j.step >= j.sched.steps) continue;
         if (small_now(j) && j.step == j.split) return build_upscale(j, step);
         if (!small_now(j) && j.enc_next < j.enc_q.size()) return build_encode(j, step);
+        if (j.step == 0 && !j.vload_done && (j.has_prev_latent || j.has_keystone_latent))
+            return build_vload(j, step);
         return build_step(j, step);
     }
     return nullptr;
@@ -1202,6 +1342,88 @@ void VideoDriver::stage_seed(const Job& j) {
     reg_[R_SEED].used = 4 * 4;
 }
 
+const RadBatch* VideoDriver::build_vload(Job& j, int step) {
+    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    const int32_t ppf = j.ppf;
+    const int32_t v_hold = j.geiru_plan.v_hold;
+    const int32_t v_src0 = j.geiru_plan.v_src0;
+    const int32_t a_hold = j.geiru_plan.a_hold;
+    const int32_t a_src0 = j.geiru_plan.a_src0;
+
+    bool have_pv = false, have_pa = false, have_kv = false;
+    if (j.has_prev_latent && v_hold > 0 && ppf > 0) {
+        const size_t elems = (size_t)v_hold * (size_t)ppf * (size_t)rad_h3::kH3PatchVals;
+        const size_t src_off = (size_t)v_src0 * (size_t)ppf * (size_t)rad_h3::kH3PatchVals;
+        if ((int64_t)(elems * 2) > reg_[R_PREV_VLAT].bytes ||
+            src_off + elems > j.prev_latent.video.size()) {
+            fail_locked(j, RAD_E_STATE, "prev_latent video exceeds VLOAD staging capacity");
+            return nullptr;
+        }
+        std::memcpy(hptr<uint16_t>(R_PREV_VLAT), j.prev_latent.video.data() + src_off, elems * 2);
+        reg_[R_PREV_VLAT].used = (int64_t)(elems * 2);
+        have_pv = true;
+    }
+    if (j.has_prev_latent && j.geiru_in.hold_audio && a_hold > 0) {
+        const size_t prev_a = j.prev_latent.hdr.audio_steps;
+        const size_t ch_elems = (size_t)a_hold * (size_t)rad_h3::kH3AudioC;
+        const size_t total_elems = 2 * ch_elems;
+        if ((int64_t)(total_elems * 2) > reg_[R_PREV_ALAT].bytes ||
+            (size_t)a_src0 + (size_t)a_hold > prev_a) {
+            fail_locked(j, RAD_E_STATE, "prev_latent audio exceeds VLOAD staging capacity");
+            return nullptr;
+        }
+        uint16_t* dst = hptr<uint16_t>(R_PREV_ALAT);
+        std::memcpy(dst, j.prev_latent.audio.data() + (size_t)a_src0 * (size_t)rad_h3::kH3AudioC,
+                    ch_elems * 2);
+        std::memcpy(dst + ch_elems,
+                    j.prev_latent.audio.data() +
+                        (prev_a + (size_t)a_src0) * (size_t)rad_h3::kH3AudioC,
+                    ch_elems * 2);
+        reg_[R_PREV_ALAT].used = (int64_t)(total_elems * 2);
+        have_pa = true;
+    }
+    if (j.geiru_plan.keystone_active && j.has_keystone_latent && ppf > 0) {
+        const size_t elems = (size_t)ppf * (size_t)rad_h3::kH3PatchVals;
+        const size_t src_off = (size_t)j.geiru_plan.keystone_src_idx * elems;
+        if ((int64_t)(elems * 2) > reg_[R_KEY_VLAT].bytes ||
+            src_off + elems > j.keystone_latent.video.size()) {
+            fail_locked(j, RAD_E_STATE, "keystone_latent exceeds VLOAD staging capacity");
+            return nullptr;
+        }
+        std::memcpy(hptr<uint16_t>(R_KEY_VLAT), j.keystone_latent.video.data() + src_off,
+                    elems * 2);
+        reg_[R_KEY_VLAT].used = (int64_t)(elems * 2);
+        have_kv = true;
+    }
+    if (!j.geiru_plan.vmask.empty()) {
+        std::memcpy(hptr<float>(R_VMASK), j.geiru_plan.vmask.data(),
+                    j.geiru_plan.vmask.size() * 4);
+        reg_[R_VMASK].used = (int64_t)j.geiru_plan.vmask.size() * 4;
+    }
+    if (!j.geiru_plan.amask.empty()) {
+        std::memcpy(hptr<float>(R_AMASK), j.geiru_plan.amask.data(),
+                    j.geiru_plan.amask.size() * 4);
+        reg_[R_AMASK].used = (int64_t)j.geiru_plan.amask.size() * 4;
+    }
+    stage_geom(j, j.geom, j.rows, 0);
+    if (upload() < 0) return nullptr;
+    base_batches(j, j.geom, 0, step);
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        const int ri = (int)r;
+        out_[r].gen = RAD_GEN_PASS_VLOAD;
+        RadVideoGenBatch& V = vout_[r];
+        if (have_pv) V.prev_vlat = dptr<uint16_t>(ri, R_PREV_VLAT);
+        if (have_pa) V.prev_alat = dptr<uint16_t>(ri, R_PREV_ALAT);
+        if (have_kv) V.key_vlat = dptr<uint16_t>(ri, R_KEY_VLAT);
+        if (!j.geiru_plan.vmask.empty()) V.vmask_d = dptr<float>(ri, R_VMASK);
+        if (!j.geiru_plan.amask.empty()) V.amask_d = dptr<float>(ri, R_AMASK);
+    }
+    pass_.kind = RAD_GEN_PASS_VLOAD;
+    pass_.job = j.id;
+    pass_.lora_slot = j.req->lora_slot;
+    return &out_[0];
+}
+
 const RadBatch* VideoDriver::build_step(Job& j, int step) {
     for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
     const bool small = small_now(j);
@@ -1221,10 +1443,126 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
     cu[1] = (int32_t)rows;
     reg_[R_CU].used = 2 * 4;
     stage_geom(j, g, plain, 0, pack);
+
+    /* Geiru: the quantized masks, and the step's modulation groups split where held rows read a
+     * cell at their own timestep (rad_h3::build_geiru_mod_layout); the cells' t_eff follow this
+     * step's sigmas. */
+    const bool geiru_active = !small && (j.has_prev_latent || j.has_keystone_latent);
+    rad_h3::H3GeiruModLayout mlay;
+    bool have_vmask = false, have_amask = false;
+    if (geiru_active) {
+        const rad_h3::H3GeiruPlan& gp = j.geiru_plan;
+        if (!gp.vmask.empty()) {
+            std::memcpy(hptr<float>(R_VMASK), gp.vmask.data(), gp.vmask.size() * 4);
+            reg_[R_VMASK].used = (int64_t)gp.vmask.size() * 4;
+            have_vmask = true;
+        }
+        if (!gp.amask.empty()) {
+            std::memcpy(hptr<float>(R_AMASK), gp.amask.data(), gp.amask.size() * 4);
+            reg_[R_AMASK].used = (int64_t)gp.amask.size() * 4;
+            have_amask = true;
+        }
+        const int32_t audio_rows = (int32_t)((decl_.audio_streams > 0
+            ? decl_.audio_streams : decl_.audio_channels) * (int64_t)g.n_audio);
+        const int32_t video_rows = (int32_t)(g.lat_frames * j.ppf);
+        const int32_t video_start = (int32_t)rows - video_rows;
+        const int32_t audio_start = video_start - audio_rows;
+        std::vector<int32_t> base_bound, base_col;
+        int32_t n_base_cells = 0;
+        if (pack) {
+            /* The pack's groups: ng + 1 boundaries, then a cell a group. */
+            const size_t ng = (pack->mod.size() - 1) / 2;
+            base_bound.assign(pack->mod.begin(), pack->mod.begin() + (std::ptrdiff_t)(ng + 1));
+            base_col.assign(pack->mod.begin() + (std::ptrdiff_t)(ng + 1), pack->mod.end());
+            n_base_cells = 1 + *std::max_element(base_col.begin(), base_col.end());
+        } else {
+            /* The plain sequence: text, soundtrack, video read cells 0, 1, 2. */
+            base_bound = { 0, (int32_t)g.n_text, audio_start + audio_rows, (int32_t)rows };
+            base_col = { 0, 1, 2 };
+            n_base_cells = 3;
+        }
+        const float* sc = hptr<float>(R_SCHED);
+        const int32_t max_cells = decl_.max_geiru_cells > 0 ? decl_.max_geiru_cells
+                                                            : rad_h3::kGeiruMaxCells;
+        if (!rad_h3::build_geiru_mod_layout(
+                base_bound.data(), (int32_t)base_col.size(), base_col.data(), n_base_cells,
+                audio_start, g.n_audio, video_start, g.lat_frames, j.ppf,
+                have_vmask ? gp.vmask.data() : nullptr, have_amask ? gp.amask.data() : nullptr,
+                sc[1], sc[4], rad_h3::kGeiruVideoPin, rad_h3::kGeiruAudioPin, max_cells,
+                (int32_t)kSegCap, &mlay)) {
+            fail_locked(j, RAD_E_STATE, "the held latents' modulation groups exceed the table");
+            return nullptr;
+        }
+        if (mlay.has_extra) {
+            const size_t nb = mlay.bound.size(), nc = mlay.col.size();
+            if ((int64_t)(nb + nc) * 4 > reg_[R_MOD].bytes ||
+                (int64_t)mlay.extra_teff.size() * 4 > reg_[R_GEIRU_TEFF].bytes) {
+                fail_locked(j, RAD_E_STATE, "the held latents' modulation groups exceed staging");
+                return nullptr;
+            }
+            int32_t* modp = hptr<int32_t>(R_MOD);
+            std::memcpy(modp, mlay.bound.data(), nb * 4);
+            std::memcpy(modp + nb, mlay.col.data(), nc * 4);
+            reg_[R_MOD].used = (int64_t)(nb + nc) * 4;
+            std::memcpy(hptr<float>(R_GEIRU_TEFF), mlay.extra_teff.data(),
+                        mlay.extra_teff.size() * 4);
+            std::memcpy(hptr<int32_t>(R_GEIRU_MD), mlay.extra_md.data(), mlay.extra_md.size() * 4);
+            reg_[R_GEIRU_TEFF].used = (int64_t)mlay.extra_teff.size() * 4;
+            reg_[R_GEIRU_MD].used = (int64_t)mlay.extra_md.size() * 4;
+        }
+    }
+
     if (upload() < 0) return nullptr;
     base_batches(j, g, rows, step);
-    for (auto& B : out_) B.gen = RAD_GEN_PASS_VSTEP;
+    for (size_t r = 0; r < out_.size(); ++r) {
+        const int ri = (int)r;
+        out_[r].gen = RAD_GEN_PASS_VSTEP;
+        RadVideoGenBatch& V = vout_[r];
+        if (have_vmask) V.vmask_d = dptr<float>(ri, R_VMASK);
+        if (have_amask) V.amask_d = dptr<float>(ri, R_AMASK);
+        if (mlay.has_extra) {
+            V.geiru_n_extra = (int32_t)mlay.extra_teff.size();
+            V.geiru_n_extra_a = mlay.n_extra_a;
+            V.geiru_n_mod_segs = (int32_t)mlay.col.size();
+            V.geiru_teff_d = dptr<float>(ri, R_GEIRU_TEFF);
+            V.geiru_md_d = dptr<int32_t>(ri, R_GEIRU_MD);
+        }
+    }
     pass_.kind = RAD_GEN_PASS_VSTEP;
+    pass_.job = j.id;
+    pass_.lora_slot = j.req->lora_slot;
+    return &out_[0];
+}
+
+const RadBatch* VideoDriver::build_vsave(Job& j, int step) {
+    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    if (!j.geiru_plan.vmask.empty()) {
+        std::memcpy(hptr<float>(R_VMASK), j.geiru_plan.vmask.data(),
+                    j.geiru_plan.vmask.size() * 4);
+        reg_[R_VMASK].used = (int64_t)j.geiru_plan.vmask.size() * 4;
+    }
+    if (!j.geiru_plan.amask.empty()) {
+        std::memcpy(hptr<float>(R_AMASK), j.geiru_plan.amask.data(),
+                    j.geiru_plan.amask.size() * 4);
+        reg_[R_AMASK].used = (int64_t)j.geiru_plan.amask.size() * 4;
+    }
+    stage_geom(j, j.geom, j.rows, 0);
+    if (upload() < 0) return nullptr;
+    base_batches(j, j.geom, j.rows, step);
+    for (size_t r = 0; r < out_.size(); ++r) {
+        const int ri = (int)r;
+        out_[r].gen = RAD_GEN_PASS_VSAVE;
+        if (!j.geiru_plan.vmask.empty()) vout_[r].vmask_d = dptr<float>(ri, R_VMASK);
+        if (!j.geiru_plan.amask.empty()) vout_[r].amask_d = dptr<float>(ri, R_AMASK);
+    }
+    const int64_t ppf = decl_.patch > 0 ? (int64_t)(j.geom.lat_h / decl_.patch) *
+                                              (j.geom.lat_w / decl_.patch) : 0;
+    const int64_t payload_bytes =
+        ((int64_t)j.geom.lat_frames * ppf * rad_h3::kH3PatchVals +
+         (int64_t)rad_h3::kH3AudioCh * j.geom.n_audio * rad_h3::kH3AudioC) *
+        2;
+    rb_.assign(1, Readback{ decl_.latent_out, payload_bytes, latent_host_ });
+    pass_.kind = RAD_GEN_PASS_VSAVE;
     pass_.job = j.id;
     pass_.lora_slot = j.req->lora_slot;
     return &out_[0];
@@ -1387,6 +1725,34 @@ int VideoDriver::done() {
     case RAD_GEN_PASS_AENCODE:
         ++j->enc_next;
         break;
+    case RAD_GEN_PASS_VLOAD:
+        j->vload_done = true;
+        break;
+    case RAD_GEN_PASS_VSAVE: {
+        j->vsave_done = true;
+        rad_h3::H3LatentHeader hdr{};
+        hdr.width = (uint32_t)(j->geom.lat_w * decl_.latent_scale);
+        hdr.height = (uint32_t)(j->geom.lat_h * decl_.latent_scale);
+        hdr.chunks = (uint32_t)j->n_chunks;
+        hdr.ppf = (uint32_t)(decl_.patch > 0 ? (j->geom.lat_h / decl_.patch) *
+                                                   (j->geom.lat_w / decl_.patch) : 0);
+        hdr.video_latents = (uint32_t)j->geom.lat_frames;
+        hdr.audio_steps = (uint32_t)j->geom.n_audio;
+        hdr.fps = (uint32_t)std::max<int64_t>(1, decl_.fps_num / std::max<int64_t>(1, decl_.fps_den));
+        std::vector<uint8_t> out_bytes;
+        std::string lerr;
+        if (!latent_host_ ||
+            (int64_t)rad_h3::h3_latent_payload_elems(hdr) * 2 > latent_bytes_ ||
+            !rad_h3::encode_h3_latent_bf16(hdr, latent_host_, &out_bytes, &lerr)) {
+            fail_locked(*j, RAD_E_STATE, "the latent could not be saved: " + lerr);
+            break;
+        }
+        VideoEvent e;
+        e.kind = VideoEvent::LATENT;
+        e.latent_bytes = std::move(out_bytes);
+        j->req->ticket->push(std::move(e));
+        break;
+    }
     case RAD_GEN_PASS_VSTEP: {
         ++j->step;
         VideoEvent e;

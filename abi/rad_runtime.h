@@ -807,6 +807,32 @@ typedef struct RadVideoGenBatch {
      * cell each reads; `seg_cu` then holds the segment boundaries. A request without references
      * stages `seg_cu`'s four and no cells. */
     const int32_t*  mod_cu;
+    /* Track 1C (Geiru latent carry, context noise, keystone attention, latent I/O).
+     * Zero-initialized by default so existing callers stay 100% compatible. */
+    uint64_t        keystone_block_mask;
+    const uint16_t* prev_vlat;
+    const uint16_t* prev_alat;
+    const uint16_t* key_vlat;
+    const float*    vmask_d;
+    const float*    amask_d;
+    const float*    geiru_teff_d;
+    const int32_t*  geiru_md_d;
+    const int32_t*  keystone_spans_d;
+    const float*    keystone_bal_d;
+    int32_t         v_hold_latents;
+    int32_t         v_dst0;
+    int32_t         a_hold_steps;
+    int32_t         a_dst0;
+    int32_t         geiru_flags;
+    int32_t         keystone_dst_idx;
+    int32_t         geiru_n_extra;
+    int32_t         geiru_n_mod_segs;
+    int32_t         keystone_ki_start;
+    int32_t         keystone_ki_len;
+    int32_t         keystone_ci_start;
+    int32_t         keystone_ci_len;
+    float           keystone_balance;
+    int32_t         geiru_n_extra_a;
 } RadVideoGenBatch;
 
 enum { RAD_SAMPLER_EULER = 0, RAD_SAMPLER_RES_MULTISTEP = 1, RAD_SAMPLER_UNIPC = 2 };

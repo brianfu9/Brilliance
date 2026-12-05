@@ -2015,6 +2015,14 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
         if (!buf_ok(d->audio_out, RAD_F32, max_samples * d->audio_channels, "audio_out"))
             return RAD_E_INVAL;
     }
+    if (d->latent_out != RAD_NULL_HANDLE) {
+        if (!buf_ok(d->latent_out, RAD_BF16, 1, "latent_out")) return RAD_E_INVAL;
+    }
+    if (d->max_geiru_cells < 0) {
+        err(RAD_E_INVAL, "declare_video_generator '%s': max_geiru_cells %d may not be negative",
+            nm, (int)d->max_geiru_cells);
+        return RAD_E_INVAL;
+    }
     if (d->duration_out != RAD_NULL_HANDLE) {
         if (!buf_ok(d->duration_out, RAD_F32, 1, "duration_out")) return RAD_E_INVAL;
         if (!(d->duration_min > 0.0 && d->duration_max > d->duration_min) ||

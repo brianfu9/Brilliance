@@ -934,6 +934,8 @@ struct VideoGenInfo {
     int32_t image_crf = 0;
     /* A length head: a request that names no length gets the one the model predicts. */
     bool    length_head = false;
+    /* Latent save/carry (RadVideoGenDecl::latent_out): H3 .h3lat binary carry + save. */
+    bool    can_latent = false;
     /* The decoders a request may name, the default first, and each one's largest frame in pixels
      * (RadVideoGenDecl::decoders); empty for a model with one. */
     std::vector<std::string> decoders;

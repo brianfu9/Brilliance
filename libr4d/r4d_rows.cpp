@@ -3620,6 +3620,14 @@ static const RadOperandSpec oFlowRM[] = {
     { "r", RAD_OPD_IN, 0 }, { "hb1", RAD_OPD_IN, 0 }, { "hb2", RAD_OPD_IN, 0 },
     { "order", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
 };
+static const RadParamSpec pFlowMaskReimpose[] = {
+    P_INT("M"), P_INT("n"), P_INTO("mode"), P_STR("dtype")
+};
+static const RadOperandSpec oFlowMaskReimpose[] = {
+    { "clean", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 }, { "eps", RAD_OPD_IN, 1 },
+    { "mask", RAD_OPD_IN, 1 }, { "geom", RAD_OPD_IN, 1 }, { "sigma", RAD_OPD_IN, 1 },
+    { "x0", RAD_OPD_INOUT, 1 },
+};
 static const RadParamSpec pPatchUnfold[] = { P_INT("M"), P_INT("C"), P_INT("pt"), P_INT("ph"),
                                              P_INT("pw"), P_STR("mul"), P_STR("add"),
                                              P_STR("dtype") };
@@ -5156,6 +5164,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("flow_res_multistep", pGenMn, oFlowRM,
            "x = r x + hb1 (x + sigma v) + hb2 x0, r = sigma_next / sigma, x0 the previous estimate; "
            "order<2 is Euler."),
+    SCHEMA("flow_mask_reimpose", pFlowMaskReimpose, oFlowMaskReimpose,
+           "a flow sampler's held rows (latent carry) in place: mode 2 copies, 0 / 1 re-impose "
+           "x = (1 - m sigma) clean + m sigma eps on rows with mask m < 1 (video r / geom[36], "
+           "soundtrack r % geom[4]) and set x0 = clean, 3 / 4 put clean back on those rows."),
     SCHEMA("patch_unfold", pPatchUnfold, oPatchUnfold,
            "patch rows unfolded to voxel rows and denormalised with f32 lists."),
     SCHEMA("vtile_gather", pVtileGather, oVtileGather,
@@ -13227,6 +13239,13 @@ R4D_ROT_QK_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGenF32), NOTUNE,
   nullptr, nullptr, r4d_rad_flow_res_multistep },
+
+{ "flow_mask_reimpose_f32", "flow_mask_reimpose", "elem",
+  "masked flow re-imposition and clean restore", "any M, row pitches honoured",
+  "f32 state and clean/eps masks",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenF32), NOTUNE,
+  nullptr, nullptr, r4d_rad_flow_mask_reimpose },
 
 { "patch_unfold_f32", "patch_unfold", "elem",
   "patch rows to denormalised voxel rows, the geometry read on the device",

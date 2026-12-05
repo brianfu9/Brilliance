@@ -220,6 +220,9 @@ TEST(a_finished_job_is_answered_by_its_id_with_no_model) {
     CHECK(f.kept_job(q) != nullptr);
     q.path = "/v1/videos/video_a/content";
     CHECK(f.kept_job(q) != nullptr);
+    /* The saved latent too, after the model that made it has closed. */
+    q.path = "/v1/videos/video_a/latent";
+    CHECK(f.kept_job(q) != nullptr);
     q.path = "/status/shape_b";
     CHECK(f.kept_job(q) != nullptr);
     /* Another job, a prefix of the id, and a route that names no job. */

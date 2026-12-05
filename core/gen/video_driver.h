@@ -23,6 +23,7 @@
  */
 #pragma once
 #include "video.h"
+#include "../../arch/minimaxh3/rad_h3_latent_io.h"
 #include "pass.h"
 #include "device/device.h"
 
@@ -111,6 +112,19 @@ private:
         /* The request named no length and the model predicts one (RadVideoGenDecl::duration_out):
          * shaped at default_chunks until its VCOND pass is done. */
         bool          auto_len = false;
+        /* The Geiru carry (rad_h3_latent_io.h): the decoded latents, the plan, and its passes
+         * (VLOAD before the first step, VSAVE after the last). */
+        bool                  save_latent = false;
+        bool                  has_prev_latent = false;
+        bool                  has_keystone_latent = false;
+        bool                  vload_done = false;
+        bool                  vsave_done = false;
+        rad_h3::H3Latent      prev_latent;
+        rad_h3::H3Latent      keystone_latent;
+        rad_h3::H3GeiruInput  geiru_in;
+        rad_h3::H3GeiruPlan   geiru_plan;
+        int32_t               ppf = 0;
+        int32_t               fps = 24;
         int32_t  lane = -1;
         bool     admitted = false;
         bool     cond_done = false;
@@ -136,7 +150,8 @@ private:
      * media and geometry. */
     enum { R_TOK, R_POS, R_CU, R_ROPE, R_GEOM, R_SCHED, R_TV, R_TA, R_SEED, R_LANE, R_FIRST,
            R_SEG, R_MOD, R_LAT, R_UP, R_MMROW, R_ENCPIX, R_ENCCRD, R_ENCCU, R_ENCPX, R_ENCSM,
-           R_ENCG, R_IMG, R_GUIDE, R_N };
+           R_ENCG, R_IMG, R_GUIDE, R_PREV_VLAT, R_PREV_ALAT, R_KEY_VLAT, R_VMASK, R_AMASK,
+           R_GEIRU_TEFF, R_GEIRU_MD, R_N };
 
     template <class T> T* hptr(int r) const { return reinterpret_cast<T*>(host_ + reg_[r].off); }
     template <class T> T* dptr(int rank, int r) const {
@@ -163,7 +178,9 @@ private:
     Job* job_locked(uint64_t id);
 
     const RadBatch* build_cond(Job& j, int step);
+    const RadBatch* build_vload(Job& j, int step);
     const RadBatch* build_step(Job& j, int step);
+    const RadBatch* build_vsave(Job& j, int step);
     const RadBatch* build_upscale(Job& j, int step);
     const RadBatch* build_audio(Job& j, int step);
     const RadBatch* build_chunk(Job& j, int step);
@@ -193,6 +210,8 @@ private:
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
+    uint16_t*           latent_host_ = nullptr;     /* latent_out's readback, bf16 [...] */
+    int64_t             latent_bytes_ = 0;
     std::vector<Readback> rb_;
 
     std::vector<RadBatch>         out_;      /* one per rank */

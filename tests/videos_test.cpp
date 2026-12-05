@@ -14,9 +14,12 @@
 #include "mm/mp4.h"
 #include "server/front.h"
 #include "cpp-httplib/httplib.h"
+#include "../arch/minimaxh3/rad_h3_latent_io.h"
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace {
@@ -91,6 +94,21 @@ struct FakeVideoGen : IVideoGen {
                 e.kind = gen::VideoEvent::STEP;
                 e.steps_done = s;
                 t.push(std::move(e));
+            }
+            if (r->save_latent && inf.can_latent) {
+                /* The driver's LATENT event: a small .h3lat of the request's size. */
+                rad_h3::H3LatentHeader h;
+                h.width = (uint32_t)r->width;
+                h.height = (uint32_t)r->height;
+                h.chunks = 7;
+                h.ppf = (uint32_t)((r->width / 32) * (r->height / 32));
+                h.video_latents = 37;
+                h.audio_steps = 207;
+                std::vector<uint16_t> payload(rad_h3::h3_latent_payload_elems(h), 0x3c00u);
+                gen::VideoEvent lv;
+                lv.kind = gen::VideoEvent::LATENT;
+                if (rad_h3::encode_h3_latent_bf16(h, payload.data(), &lv.latent_bytes))
+                    t.push(std::move(lv));
             }
             if (t.channels > 0) {
                 gen::VideoEvent a;
@@ -1651,6 +1669,165 @@ TEST(ref2va_combines_ref_image_and_first_frame_with_sequential_picture_labels) {
     CHECK_EQ(g.refs[0].index, 1);
     CHECK_EQ(g.refs[1].kind, gen::VideoRefMedia::FIRST_FRAME);
     CHECK_EQ(g.refs[1].index, 2);
+}
+
+namespace {
+/* A 7-chunk 256x256 clip's .h3lat (ppf 64, 37 latents, 207 audio steps). */
+std::string h3lat_256(uint32_t ppf = 64) {
+    rad_h3::H3LatentHeader h;
+    h.width = 256; h.height = 256; h.chunks = 7; h.ppf = ppf;
+    h.video_latents = 37; h.audio_steps = 207;
+    std::vector<uint16_t> payload(rad_h3::h3_latent_payload_elems(h), 0x3c00u);
+    std::vector<uint8_t> b;
+    rad_h3::encode_h3_latent_bf16(h, payload.data(), &b);
+    return std::string(b.begin(), b.end());
+}
+HttpRequest geiru_form(std::vector<FormPart> extra) {
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/videos";
+    q.form = { FormPart{ "prompt", "", "", "the next shot" }, FormPart{ "size", "", "", "256x256" } };
+    for (auto& p : extra) q.form.push_back(std::move(p));
+    return q;
+}
+}  /* namespace */
+
+/* The Geiru carry's fields reach the generator; the latents ride as multipart parts named
+ * prev_latent / keystone_latent (taken before the reference names are parsed). */
+TEST(geiru_carry_fields_and_latent_parts_reach_the_generator) {
+    Videos v;
+    v.gen.inf.can_latent = true;
+    const std::string lat = h3lat_256();
+    HttpRequest q = geiru_form({
+        FormPart{ "save_latent", "", "", "true" },
+        FormPart{ "overlap_frames", "", "", "39" },
+        FormPart{ "drop_last", "", "", "17" },
+        FormPart{ "drop_first", "", "", "0" },
+        FormPart{ "hold_audio", "", "", "false" },
+        FormPart{ "audio_drop_last", "", "", "5" },
+        FormPart{ "audio_feather_ticks", "", "", "8" },
+        FormPart{ "degradation_protection", "", "", "true" },
+        FormPart{ "context_noise_strength", "", "", "0.25" },
+        FormPart{ "context_noise_fade", "", "", "ease" },
+        FormPart{ "context_noise_skip_first", "", "", "false" },
+        FormPart{ "keystone_placement", "", "", "frame0" },
+        FormPart{ "keystone_balance", "", "", "1.0" },
+        FormPart{ "prev_latent", "prev.h3lat", "application/octet-stream", lat },
+        FormPart{ "keystone_latent", "key.h3lat", "application/octet-stream", lat },
+    });
+    const HttpResponse r = v.f->srv->router().dispatch(q);
+    REQUIRE_EQ(r.status, 200);
+    const gen::VideoRequest& g = v.gen.last();
+    CHECK(g.save_latent);
+    CHECK_EQ(g.prev_latent_bytes.size(), lat.size());
+    CHECK_EQ(g.keystone_latent_bytes.size(), lat.size());
+    CHECK_EQ(g.overlap_frames, 39);
+    CHECK_EQ(g.drop_last, 17);
+    CHECK_EQ(g.drop_first, 0);
+    CHECK(!g.hold_audio);
+    CHECK_EQ(g.audio_drop_last, 5);
+    CHECK_EQ(g.audio_feather_ticks, 8);
+    CHECK(g.degradation_protection);
+    CHECK_NEAR(g.context_noise_strength, 0.25f, 1e-6f);
+    CHECK_EQ(g.context_noise_fade, (int32_t)rad_h3::H3_NOISE_FADE_EASE);
+    CHECK(!g.context_noise_skip_first);
+    CHECK_EQ(g.keystone_placement, (int32_t)rad_h3::H3_KEYSTONE_PLACE_FRAME0);
+    v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
+    /* Geiru's defaults when the fields are absent: audio held, protection on, latent 0 skipped. */
+    REQUIRE_EQ(v.create(Videos::body()).status, 200);
+    CHECK(v.gen.last().hold_audio);
+    CHECK(v.gen.last().degradation_protection);
+    CHECK(v.gen.last().context_noise_skip_first);
+    CHECK(!v.gen.last().save_latent);
+}
+
+/* What this build refuses, each a 400 naming its field before anything is queued: keystone
+ * attention, a latent with latent_upscale, a file that is not .h3lat, a job with no latent, and
+ * any latent field on a model that does not carry latents. */
+TEST(geiru_requests_this_build_cannot_serve_are_400s) {
+    Videos v;
+    v.gen.inf.can_latent = true;
+    v.gen.inf.upscale_max = 2.0;
+    const std::string want = "keystone attention (keystone_balance > 1, keystone_blocks, "
+                             "keystone_take_from) is not in this build";
+    for (const auto& [field, value] : std::vector<std::pair<std::string, json>>{
+             { "keystone_balance", 2.5 }, { "keystone_blocks", "31-33,36-44,47" },
+             { "keystone_take_from", "last" } }) {
+        const HttpResponse r = v.create(Videos::body({ { field, value } }));
+        CHECK_EQ(r.status, 400);
+        const json e = json::parse(r.body, nullptr, false)["error"];
+        CHECK_EQ(str_at(e, "param"), field);
+        CHECK(has(str_at(e, "message"), want));
+    }
+    CHECK_EQ(v.refused(Videos::body({ { "keystone_balance", -1 } })), std::string("keystone_balance"));
+    CHECK_EQ(v.refused(Videos::body({ { "context_noise_strength", 1.5 } })),
+             std::string("context_noise_strength"));
+    CHECK_EQ(v.refused(Videos::body({ { "context_noise_fade", "cubic" } })),
+             std::string("context_noise_fade"));
+    CHECK_EQ(v.refused(Videos::body({ { "overlap_frames", -3 } })), std::string("overlap_frames"));
+    CHECK_EQ(v.refused(Videos::body({ { "prev_latent_job", "video_nope" } })),
+             std::string("prev_latent_job"));
+    CHECK_EQ(v.refused(Videos::body({ { "keystone_latent_job", "../x" } })),
+             std::string("keystone_latent_job"));
+    const std::string lat = h3lat_256();
+    for (const char* part : { "prev_latent", "keystone_latent" }) {
+        HttpRequest q = geiru_form({ FormPart{ "latent_upscale", "", "", "2.0" },
+                                     FormPart{ part, "a.h3lat", "application/octet-stream", lat } });
+        const HttpResponse r = v.f->srv->router().dispatch(q);
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                 std::string("latent_upscale"));
+        q = geiru_form({ FormPart{ part, "a.h3lat", "application/octet-stream", "not a latent" } });
+        CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
+    }
+    CHECK_EQ(v.gen.got.size(), (size_t)0);
+    /* keystone_balance 1 is no attention at all: taken. */
+    REQUIRE_EQ(v.create(Videos::body({ { "keystone_balance", 1.0 } })).status, 200);
+    v.gen.inf.can_latent = false;
+    CHECK_EQ(v.refused(Videos::body({ { "save_latent", true } })), std::string("save_latent"));
+    HttpRequest q = geiru_form({ FormPart{ "prev_latent", "a.h3lat", "application/octet-stream", lat } });
+    CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
+}
+
+/* save_latent: the finished job names its latent, GET /v1/videos/{id}/latent serves the .h3lat,
+ * and a later request takes it by job id (prev_latent_job / keystone_latent_job). */
+TEST(a_saved_latent_is_served_and_chains_into_the_next_shot) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
+    Videos v;
+    v.gen.inf.can_latent = true;
+    const HttpResponse r1 = v.create(Videos::body({ { "save_latent", true } }));
+    REQUIRE_EQ(r1.status, 200);
+    const std::string id1 = str_at(json::parse(r1.body, nullptr, false), "id");
+    const json done = v.wait(id1);
+    if (str_at(done, "status") == "failed" && has(str_at(done["error"], "message"), "no libavcodec"))
+        SKIP("video encoder unavailable");
+    REQUIRE_EQ(str_at(done, "status"), std::string("completed"));
+    CHECK_EQ(str_at(done, "latent_id"), id1);
+    const HttpResponse dl = v.f->get(("/v1/videos/" + id1 + "/latent").c_str());
+    REQUIRE_EQ(dl.status, 200);
+    rad_h3::H3Latent got;
+    REQUIRE(rad_h3::decode_h3_latent((const uint8_t*)dl.body.data(), dl.body.size(), &got));
+    CHECK_EQ(got.hdr.ppf, 64u);
+    CHECK_EQ(got.hdr.video_latents, 37u);
+    /* A job saved without the latent has none to serve. */
+    const HttpResponse r0 = v.create(Videos::body());
+    const std::string id0 = str_at(json::parse(r0.body, nullptr, false), "id");
+    v.wait(id0);
+    CHECK_EQ(v.f->get(("/v1/videos/" + id0 + "/latent").c_str()).status, 404);
+    CHECK_EQ(v.refused(Videos::body({ { "prev_latent_job", id0 } })), std::string("prev_latent_job"));
+
+    const HttpResponse r2 = v.create(Videos::body({ { "prev_latent_job", id1 },
+                                                    { "keystone_latent_job", id1 },
+                                                    { "overlap_frames", 39 } }));
+    REQUIRE_EQ(r2.status, 200);
+    CHECK(v.gen.last().prev_latent_bytes == std::vector<uint8_t>(dl.body.begin(), dl.body.end()));
+    CHECK(v.gen.last().keystone_latent_bytes == v.gen.last().prev_latent_bytes);
+    /* Not both forms of one latent. */
+    HttpRequest q = geiru_form({ FormPart{ "prev_latent_job", "", "", id1 },
+                                 FormPart{ "prev_latent", "a.h3lat", "application/octet-stream",
+                                           dl.body } });
+    CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
+    v.wait(str_at(json::parse(r2.body, nullptr, false), "id"));
 }
 
 RAD_TEST_MAIN()

@@ -13309,6 +13309,61 @@ void flow_rm_cases(const Plugin& pl) {
     }
 }
 
+/* flow_mask_reimpose: the latent carry's held rows. Video (mode 0, mask a latent frame of `ppf`
+ * rows) and soundtrack (mode 1, channel-first, mask r % n_audio) re-imposed at one sigma with x0
+ * reset, then the restore (3) and the copy (2); x and x0 at wider pitches whose gaps stay
+ * untouched. The same arithmetic as libref's ref_flow_mask_reimpose; every value exact. */
+void flow_mask_cases(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "flow_mask_reimpose_f32");
+    if (!r) { ok("flow_mask_reimpose_f32", false, "row absent"); return; }
+    const int64_t n = 96, xld = 100, x0ld = 98, ppf = 3, F = 5, M = F * ppf;
+    const std::vector<float> mask = { 0.0f, 0.4f, 1.0f, 0.8f, 1.0f };
+    std::vector<int32_t> geom(40, 0);
+    geom[4] = (int32_t)M;   /* RAD_VGEOM_N_AUDIO: here the soundtrack is M rows a channel */
+    geom[36] = (int32_t)ppf;
+    for (const int mode : { 0, 1, 3, 2 }) {
+        const bool audio = mode == 1;
+        const int64_t rows = audio ? 2 * M : M;
+        std::vector<float> amask(audio ? (size_t)M : 0);
+        for (size_t i = 0; i < amask.size(); ++i) amask[i] = mask[i % mask.size()];
+        const std::vector<float>& mk = audio ? amask : mask;
+        std::vector<float> clean = randv((size_t)(rows * n), 2.0f), eps = randv((size_t)(rows * n), 1.0f);
+        std::vector<float> x = randv((size_t)(rows * xld), 3.0f), x0 = randv((size_t)(rows * x0ld), 2.0f);
+        const std::vector<float> sg = { 0.625f };
+        void* dx = up_f32(x);
+        void* dx0 = up_f32(x0);
+        RadTensor tx = T(dx, RAD_F32, { rows, n }); tx.stride[0] = xld;
+        RadTensor tx0 = T(dx0, RAD_F32, { rows, n }); tx0.stride[0] = x0ld;
+        RadTensor none = T(nullptr, RAD_F32, { 1 }); absent(none);
+        const bool re = mode == 0 || mode == 1;
+        const int rc = launch(r, { T(up_f32(clean), RAD_F32, { rows, n }), tx,
+                                   re ? T(up_f32(eps), RAD_F32, { rows, n }) : none,
+                                   mode == 2 ? none : T(up_f32(mk), RAD_F32, { (int64_t)mk.size() }),
+                                   mode == 2 ? none : TI32({ 40 }, geom),
+                                   re ? T(up_f32(sg), RAD_F32, { 1 }) : none,
+                                   re ? tx0 : none },
+                              { PI("M", rows), PI("n", n), PI("mode", mode), PS("dtype", "f32") });
+        const std::string nm = fmt("flow_mask_reimpose_f32 mode %d", mode);
+        if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        std::vector<float> wantx = x, wantx0 = x0;
+        for (int64_t row = 0; row < rows; ++row) {
+            const float m = mode == 2 ? 0.0f : mk[(size_t)(audio ? row % M : row / ppf)];
+            if (mode != 2 && !(m < 1.0f)) continue;
+            const float s = re ? m * sg[0] : 0.0f;
+            for (int64_t c = 0; c < n; ++c) {
+                const float cl = clean[(size_t)(row * n + c)];
+                wantx[(size_t)(row * xld + c)] =
+                    s == 0.0f ? cl : (1.0f - s) * cl + s * eps[(size_t)(row * n + c)];
+                if (re) wantx0[(size_t)(row * x0ld + c)] = cl;
+            }
+        }
+        int64_t bad = differ(down_f32(dx, wantx.size()), wantx);
+        bad += differ(down_f32(dx0, wantx0.size()), wantx0);
+        ok((nm + " exact, the gaps untouched").c_str(), bad == 0,
+           fmt("%lld values differ", (long long)bad));
+    }
+}
+
 /* grid_pos3: MiniMax-H3's tile of 7 x 16 x 16 and its registers over two periods, written into a
  * [3, M] view of a wider plane; exact. */
 void grid_pos3_cases(const Plugin& pl) {
@@ -45509,6 +45564,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("rms_mod_bf16")) vid::rms_mod_cases(pl, false);
     if (sel("flow_x0_step_f32")) vid::flow_x0_cases(pl);
     if (sel("flow_res_multistep_f32")) vid::flow_rm_cases(pl);
+    if (sel("flow_mask_reimpose_f32")) vid::flow_mask_cases(pl);
     if (sel("grid_pos3")) vid::grid_pos3_cases(pl);
     if (sel("snake_aa_f32")) vid::snake_aa_cases(pl);
     /* A video latent upscaler's ops, at its source and target sizes. */

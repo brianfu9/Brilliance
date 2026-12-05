@@ -1240,6 +1240,13 @@ static const RadOperandSpec oAttnPS[] = { OPD("q"), OPD("k"), OPD("v"), OPD_O("k
                                           OPD_O("block_table"), OPD_O("seqused"), OPD("cu_seqlens"),
                                           OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("k_i8"),
                                           OPD_O("k_scale"), OUT("out"), OPD_O("v_scale") };
+static const RadParamSpec pFlowMaskReimpose[] = {
+    P_INT("M"), P_INT("n"), P_INTO("mode"), P_STR("dtype")
+};
+static const RadOperandSpec oFlowMaskReimpose[] = {
+    OPD("clean"), INOUT("x"), OPD_O("eps"), OPD_O("mask"), OPD_O("geom"), OPD_O("sigma"),
+    INOUT_O("x0")
+};
 
 /* ---- video generation (ref_video.cpp). `geom` is the request's latent geometry, i32 on the
  * device: (F, Hp, Wp) for patch_unfold, (frames, H, W) for vtile_gather and (frames, H, W, first,
@@ -2694,6 +2701,11 @@ static const RadOpSchema kSchemas[] = {
   "then d written back for the next). order<2 makes it Euler (x = r x + (1 - r) d), the first "
   "step, a schedule restart and the last step; there hb1 + hb2 = 1 - r. sigma, r, hb1, hb2 and "
   "order one f32 each; x and x0 f32 (MiniMax-H3's DPM-Solver++2M / res_multistep)." },
+{ "flow_mask_reimpose", ARR(pFlowMaskReimpose), ARR(oFlowMaskReimpose),
+  "a flow sampler's held rows (latent carry), in place. mode 2: x = clean on every row. mode 0 "
+  "(video, mask index r / geom[36], the patch rows a latent frame) and 1 (soundtrack, channel-first, "
+  "mask index r % geom[4]): on a row with mask m < 1, s = m sigma and x = (1 - s) clean + s eps "
+  "(x = clean when s is 0), and with `x0` x0 = clean. mode 3 / 4: x = clean on those rows. f32." },
 { "patch_unfold", ARR(pPatchUnfold), ARR(oPatchUnfold),
   "patch rows [F Hp Wp, C pt ph pw] (geom = (F, Hp, Wp)) unfolded to voxel rows "
   "[(F pt) (Hp ph) (Wp pw), C] and denormalised, f32(f32(x * mul[c]) + add[c]) with `mul` and "
@@ -3742,6 +3754,8 @@ SIMPLE("ref_flow_x0_step", "flow_x0_step", "elem", "a sampler step toward the cl
        DT_FLOAT, ref_flow_x0_step),
 SIMPLE("ref_flow_res_multistep", "flow_res_multistep", "elem",
        "a second-order sampler step on the clean estimate", DT_FLOAT, ref_flow_res_multistep),
+SIMPLE("ref_flow_mask_reimpose", "flow_mask_reimpose", "elem",
+       "masked flow re-imposition and clean restore", DT_FLOAT, ref_flow_mask_reimpose),
 SIMPLE("ref_patch_unfold", "patch_unfold", "elem", "patch rows to denormalised voxel rows",
        DT_FLOAT, ref_patch_unfold),
 SIMPLE("ref_vtile_gather", "vtile_gather", "elem", "a video decoder's tiles out of the latent",

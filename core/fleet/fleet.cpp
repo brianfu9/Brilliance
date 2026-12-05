@@ -386,7 +386,7 @@ int64_t host_available() {
     }
     return std::min(kb < 0 ? INT64_MAX : (int64_t)kb * 1024, cgroup_least_room());
 }
-constexpr int64_t kHostFloor = (int64_t)8 << 30;
+constexpr int64_t kHostFloor = (int64_t)4 << 30;   /* (local) 4 GiB cushion (upstream 8 GiB) */
 /* Host room a fill from the drive leaves for the next load's pools and staging. */
 constexpr int64_t kFillSlack = (int64_t)2 << 30;
 /* dev_page_promote's unit: the paging chunk. */
@@ -2485,6 +2485,8 @@ void Fleet::load_op(Model& m) {
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
+            std::optional<Raised> host_wait_flag;
+            bool said_host = false;
             for (int64_t i = 0; i < host_tries; ++i) {
                 /* A load in flight counts twice, so beside one parked models go only once that
                  * has had time to pass. With none in flight the figure is exact and they go at
@@ -2496,6 +2498,13 @@ void Fleet::load_op(Model& m) {
                 if (free_host >= pools || g_stop.load() || warm) break;
                 /* Every other model is unloaded: the host has no more to give. */
                 if (exact && i >= 10 && alone_on_host(m)) break;
+                if (!said_host) {
+                    host_wait_flag.emplace(m.waiting_host);
+                    RAD_INFO("model %s: waiting for %s of host memory to pin (%s available, %s of it kept free)",
+                             name.c_str(), humanb(pools).c_str(), humanb(host_available()).c_str(),
+                             humanb(kHostFloor).c_str());
+                    said_host = true;
+                }
                 room.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 room.lock();

@@ -175,7 +175,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom g_attn = g;
     g_attn.w_bf16 = true;
     AttnQ::Wire aw{};
-    aw.x = m.b_x; aw.h = m.a_h; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.attn.x = m.b_attn;
+    aw.x = m.b_x; aw.h.x = m.a_h.x; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.attn.x = m.b_attn;
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
     m.layers.resize((size_t)g.n_layer);

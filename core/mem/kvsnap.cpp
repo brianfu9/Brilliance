@@ -482,6 +482,14 @@ void collect(const KvSnapMeta& meta, const PrefixCache& prefix, const IdleTiers&
     pc_map.reserve(pc_entries.size());
     for (const auto& e : pc_entries) pc_map.emplace(e.key, &e);
 
+    /* Skip LoRA-served sessions and blocks belonging only to LoRA chains: an adapter's load uid
+     * is in every block's key, so the next process cannot hit it (mirrors prefix_file.cpp). */
+    std::unordered_set<BlockHash, BlockHashHash> lora_keys, non_lora_keys;
+    for (const auto& s : tier_sessions) {
+        if (s.last_lora_slot >= 0) lora_keys.insert(s.chain.begin(), s.chain.end());
+        else                       non_lora_keys.insert(s.chain.begin(), s.chain.end());
+    }
+
     const HostArena& arena = tiers.arena();
     std::vector<SaveEntry>& entries = set->entries;
     entries.reserve(tier_recs.size());
@@ -490,6 +498,7 @@ void collect(const KvSnapMeta& meta, const PrefixCache& prefix, const IdleTiers&
 
     for (const auto& r : tier_recs) {
         if (r.host_slot < 0 || !arena.in_use(r.host_slot)) continue;
+        if (lora_keys.count(r.key) && !non_lora_keys.count(r.key)) continue;
         auto it = pc_map.find(r.key);
         if (it == pc_map.end()) continue;
         const PrefixCache::SnapEntry& pe = *it->second;
@@ -551,6 +560,7 @@ void collect(const KvSnapMeta& meta, const PrefixCache& prefix, const IdleTiers&
         if (meta.ckpt_tips && !ckpts.empty() && meta.block_size > 0) {
             std::vector<char> keep(ckpts.size(), 0), on_chain(ckpts.size(), 0);
             for (const auto& s : tier_sessions) {
+                if (s.last_lora_slot >= 0) continue;
                 size_t n = 0;
                 while (n < s.chain.size() && saved_keys.count(s.chain[n])) ++n;
                 int64_t best = -1;
@@ -578,6 +588,7 @@ void collect(const KvSnapMeta& meta, const PrefixCache& prefix, const IdleTiers&
     std::vector<SaveSession>& sessions = set->sessions;
     sessions.reserve(tier_sessions.size());
     for (const auto& s : tier_sessions) {
+        if (s.last_lora_slot >= 0) continue;
         size_t keep = 0;
         while (keep < s.chain.size() && saved_keys.count(s.chain[keep])) ++keep;
         if (keep == 0) continue;
@@ -1881,6 +1892,9 @@ int kvsnap_load(const std::string& path,
                               s.label);
         ++n_loaded_sessions;
     }
+    /* A capacity cut or disk-mode restore can leave chains with unreachable tails; sweep_dead()
+     * trims them at the next step (mirrors prefix_file.cpp). */
+    prefix->note_dead();
 
     /* (local) The generation on disk, ALL its records and extents, loaded or not: a delta save
      * reuses the loaded ones and never allocates over any of them. A v1 file leaves the state

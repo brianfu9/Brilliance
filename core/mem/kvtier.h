@@ -326,6 +326,7 @@ public:
         int64_t                n_tokens = 0;
         uint64_t               first_seen_ns = 0;
         uint64_t               last_used_ns = 0;
+        int32_t                last_lora_slot = -1;
         std::string            label;
         std::vector<BlockHash> chain;
     };

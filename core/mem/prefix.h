@@ -605,6 +605,8 @@ public:
     /* (local) A save wrote these checkpoints' slots into the generation it committed
      * (KvSnapState::synced_ckpts), only while the prefix still holds the slot the save read. */
     void mark_ckpt_synced(const std::vector<std::pair<BlockHash, int32_t>>& written);
+    /* (local) Mark dead-tail cleanup pending after a snapshot restore (mirrors prefix_file.cpp). */
+    void note_dead() { dead_pending_ = true; }
 
     struct Stats {
         int64_t lookups = 0, block_hits = 0, block_misses = 0;

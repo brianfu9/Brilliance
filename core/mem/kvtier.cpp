@@ -845,12 +845,13 @@ void IdleTiers::export_snap(std::vector<SnapHostRec>* host_recs,
         sessions->reserve(sessions_.size());
         for (const auto& kvp : sessions_) {
             SnapSession ss;
-            ss.id            = kvp.first;
-            ss.n_tokens      = kvp.second.n_tokens;
-            ss.first_seen_ns = kvp.second.first_seen_ns;
-            ss.last_used_ns  = kvp.second.last_used_ns;
-            ss.label         = kvp.second.label;
-            ss.chain         = kvp.second.chain;
+            ss.id             = kvp.first;
+            ss.n_tokens       = kvp.second.n_tokens;
+            ss.first_seen_ns  = kvp.second.first_seen_ns;
+            ss.last_used_ns   = kvp.second.last_used_ns;
+            ss.last_lora_slot = kvp.second.last_lora_slot;
+            ss.label          = kvp.second.label;
+            ss.chain          = kvp.second.chain;
             sessions->push_back(std::move(ss));
         }
     }

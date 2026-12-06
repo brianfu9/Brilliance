@@ -3686,8 +3686,8 @@ void Engine::kvsnap_load_file() {
     KvSnapResult res{};
     const int rc = kvsnap_load(cfg_.prefix_cache_file, kvsnap_meta_, &lead.prefix, &lead.tiers,
                                ck, &res, &snap_state_);
-    if (rc != RAD_OK) snap_state_ = {};   /* (local) the next save is a full save */
-    /* (local) The write tally the file carried; a missing, v1, pre-tally or unreadable file
+    if (rc != RAD_OK && snap_state_.source_version == 0) snap_state_ = {};   /* (local) the next save is a full save */
+    /* (local) The write tally the file carried; a missing, old-version, or unreadable file
      * starts it at 0. */
     snap_written_total_.store(rc == RAD_OK ? res.written_total : 0, std::memory_order_relaxed);
     if (rc == RAD_OK && res.written_total > 0) snap_tally_since_ = "first run";
@@ -3695,11 +3695,10 @@ void Engine::kvsnap_load_file() {
         RAD_INFO("kv snap: no existing snapshot at %s; starting cold",
                  cfg_.prefix_cache_file.c_str());
     } else if (rc == RAD_OK) {
-        /* (local) the format, and for v2 the generation and the read spans after merging */
-        const std::string fmt_s = res.version == 2
-            ? "v2 gen " + std::to_string((unsigned long long)res.gen) + ", " +
-                  std::to_string((long long)res.spans) + " spans"
-            : "v1";
+        /* (local) the format, generation, and the read spans after merging */
+        const std::string fmt_s = "v" + std::to_string(res.version) + " gen " +
+                                  std::to_string((unsigned long long)res.gen) + ", " +
+                                  std::to_string((long long)res.spans) + " spans";
         RAD_INFO("kv snap: restored %lld block(s) (%lld tokens), %lld checkpoint(s), %lld "
                  "session(s) (%s) from %s (%s) in %.2f s (skipped %lld expired, %lld capacity)",
                  (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),

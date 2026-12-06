@@ -35,59 +35,32 @@ namespace rad {
 namespace {
 
 constexpr uint32_t kMagicHead = 0x53564B52u; /* "RKVS" */
-constexpr uint32_t kMagicFoot = 0x524B5653u; /* "SVKR" */
-constexpr uint32_t kVersion   = 1u;
+constexpr uint32_t kVersion1  = 1u;
+constexpr uint32_t kVersion2  = 2u;
+constexpr uint32_t kVersion3  = 3u;
 constexpr uint64_t kAlign     = 4096ull;
 constexpr uint64_t kMaxMeta   = 512ull << 20;
 constexpr uint64_t kRestoredSessionBase = 1ull << 62;
 
-/* (local) Format v2: two superblock copies at 0 and 4096, then extents (payloads and the index)
+/* (local) Format v3: two superblock copies at 0 and 4096, then extents (payloads and the index)
  * anywhere at or after 8192. The superblock with the highest valid generation names the live
  * index; the index names every live extent. A delta save writes only the payloads the file lacks
- * into free space, then the index, then one superblock: the durable superblock is the commit. */
-constexpr uint32_t kVersion2   = 2u;
+ * into free space, then the index, then one superblock: the durable superblock is the commit.
+ * Format v3 bumps the version for Brilliance v0.4.0 (CheckpointStore + extended fingerprint);
+ * v1 and v2 files are rejected as older format and start cold. */
 constexpr uint32_t kMagicIdx   = 0x49564B52u; /* "RKVI" */
 constexpr uint64_t kSuperSlot  = 4096ull;
 constexpr uint64_t kSuperArea  = 2 * kSuperSlot;
 /* A delta save puts new entries in a gap only when it holds this many entry strides; otherwise at
  * the tail, so the new payload stays a few long sequential runs. */
 constexpr uint64_t kGapMinStrides = 32;
-/* A save that grows a file must leave this much free on its volume. On terra C: holds the WSL
- * vhdx, and WSL crashed twice when C: filled. */
+/* A save that grows a file must leave this much free on its volume. */
 constexpr uint64_t kFreeMargin = 2ull << 30;
 
-struct SnapHeader {
-    uint32_t magic;
-    uint32_t version;
-    uint64_t fingerprint;
-    uint64_t saved_wall_ns;
-    int64_t  block_size;
-    int64_t  entry_bytes;
-    int64_t  ckpt_bytes;
-    int64_t  checkpoint_interval;
-    uint64_t n_entries;
-    uint64_t n_ckpts;
-    uint64_t n_sessions;
-    uint64_t meta_bytes;
-    uint64_t meta_checksum;
-    uint64_t entry_data_off;
-    uint64_t ckpt_data_off;
-    uint64_t total_bytes;
-    uint64_t reserved;
-};
-static_assert(sizeof(SnapHeader) == 128, "SnapHeader must be 128 bytes");
-
-struct SnapFooter {
-    uint32_t magic;
-    uint32_t version;
-    uint64_t total_bytes;
-};
-static_assert(sizeof(SnapFooter) == 16, "SnapFooter must be 16 bytes");
-
-/* (local) v2 superblock: 128 bytes at the start of a 4 KiB slot; slot = gen % 2. */
+/* (local) v3 superblock: 128 bytes at the start of a 4 KiB slot; slot = gen % 2. */
 struct SnapSuper {
-    uint32_t magic;             /* kMagicHead, as v1: an old engine reads it and rejects the version */
-    uint32_t version;           /* 2 */
+    uint32_t magic;             /* kMagicHead: an older engine reads it and rejects version 3 */
+    uint32_t version;           /* 3 */
     uint64_t gen;               /* 1, 2, 3, ... */
     uint64_t fingerprint;
     uint64_t saved_wall_ns;
@@ -654,7 +627,7 @@ std::vector<uint8_t> build_index(uint64_t gen, const SaveSet& set, const std::ve
     BufWriter w;
     IdxHead h{};
     h.magic      = kMagicIdx;
-    h.version    = kVersion2;
+    h.version    = kVersion3;
     h.gen        = gen;
     h.n_entries  = set.entries.size();
     h.n_ckpts    = set.ckpts.size();
@@ -708,7 +681,7 @@ bool pick_super(const uint8_t* area, SnapSuper* best) {
     for (int slot = 0; slot < 2; ++slot) {
         SnapSuper sb{};
         std::memcpy(&sb, area + (size_t)slot * kSuperSlot, sizeof(sb));
-        if (sb.magic != kMagicHead || sb.version != kVersion2 || sb.gen == 0) continue;
+        if (sb.magic != kMagicHead || sb.version != kVersion3 || sb.gen == 0) continue;
         if ((sb.gen % 2) != (uint64_t)slot || super_sum(sb) != sb.sb_sum) continue;
         if (!found || sb.gen > best->gen) { *best = sb; found = true; }
     }
@@ -735,7 +708,7 @@ SnapSuper make_super(const KvSnapMeta& meta, const Geo& g, uint64_t gen, uint64_
                      uint64_t file_bytes, uint64_t live_bytes) {
     SnapSuper sb{};
     sb.magic               = kMagicHead;
-    sb.version             = kVersion2;
+    sb.version             = kVersion3;
     sb.gen                 = gen;
     sb.fingerprint         = meta.fingerprint;
     sb.saved_wall_ns       = save_wall;
@@ -905,7 +878,7 @@ int save_full(const std::string& path, const KvSnapMeta& meta, const Geo& g, con
         const std::vector<char> all_e(set.entries.size(), 1), all_c(set.ckpts.size(), 1);
         commit_state(state, set, g, gen, eloc, cloc, index_off, index_ext, file_bytes, live_bytes,
                      all_e, all_c);
-        state->source_version = (int)kVersion2;
+        state->source_version = (int)kVersion3;
         state->written_total  = tally_base + this_save;
     }
     if (out) {
@@ -919,7 +892,7 @@ int save_full(const std::string& path, const KvSnapMeta& meta, const Geo& g, con
         out->file_bytes     = (int64_t)file_bytes;
         out->live_bytes     = (int64_t)live_bytes;
         out->gen            = gen;
-        out->version        = (int)kVersion2;
+        out->version        = (int)kVersion3;
     }
     return RAD_OK;
 }
@@ -1239,7 +1212,7 @@ int save_delta(const std::string& path, const KvSnapMeta& meta, const Geo& g, co
     /* Step 13. */
     commit_state(st, set, g, gen, eloc, cloc, index_off, index_ext, new_file_bytes, new_live,
                  e_new, c_new);
-    st->source_version = (int)kVersion2;
+    st->source_version = (int)kVersion3;
     st->written_total  = tally_base + this_save;
     if (out) {
         out->bytes          = (int64_t)new_file_bytes;
@@ -1255,7 +1228,7 @@ int save_delta(const std::string& path, const KvSnapMeta& meta, const Geo& g, co
         out->file_bytes     = (int64_t)new_file_bytes;
         out->live_bytes     = (int64_t)new_live;
         out->gen            = gen;
-        out->version        = (int)kVersion2;
+        out->version        = (int)kVersion3;
     }
     return RAD_OK;
 }
@@ -1305,7 +1278,10 @@ int kvsnap_save(const std::string& path,
     if (!state) {
         reason = "no-state";
     } else if (!state->valid) {
-        reason = state->source_version == (int)kVersion ? "v1" : "no-state";
+        reason = (state->source_version == (int)kVersion1 ||
+                  state->source_version == (int)kVersion2)
+                     ? "old-version"
+                     : "no-state";
     } else {
         const int rc = save_delta(path, meta, g, set, arena, ck_store, save_wall, out, state,
                                   &reason);
@@ -1422,108 +1398,8 @@ bool read_sessions(BufReader& mr, std::vector<LoadSession>* out, const std::stri
     return true;
 }
 
-/* The v1 layout: header, metadata, packed payloads, footer (the pre-v2 code path). */
-int parse_v1(const std::string& path, const KvSnapMeta& meta, DirectFile& df, int64_t file_size,
-             Parsed* ps) {
-    if (file_size < (int64_t)(sizeof(SnapHeader) + sizeof(SnapFooter))) {
-        RAD_WARN("kv snap: %s is truncated (%lld bytes); starting cold",
-                 path.c_str(), (long long)file_size);
-        return RAD_E_FORMAT;
-    }
-
-    SnapHeader hdr{};
-    SnapFooter ftr{};
-    if (df.read_at(&hdr, 0, (int64_t)sizeof(hdr)) != RAD_OK) return RAD_E_IO;
-    if (df.read_at(&ftr, file_size - (int64_t)sizeof(ftr), (int64_t)sizeof(ftr)) != RAD_OK)
-        return RAD_E_IO;
-
-    if (hdr.magic != kMagicHead || hdr.version != kVersion ||
-        ftr.magic != kMagicFoot || ftr.version != kVersion ||
-        hdr.total_bytes != (uint64_t)file_size || ftr.total_bytes != (uint64_t)file_size) {
-        RAD_WARN("kv snap: %s header/footer invalid or truncated; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (hdr.fingerprint != meta.fingerprint) {
-        RAD_WARN("kv snap: %s fingerprint mismatch (model or KV layout changed); starting cold",
-                 path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (hdr.block_size != meta.block_size || hdr.entry_bytes != meta.entry_bytes ||
-        hdr.ckpt_bytes != meta.ckpt_bytes || hdr.checkpoint_interval != meta.checkpoint_interval) {
-        RAD_WARN("kv snap: %s geometry mismatch; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (hdr.meta_bytes > kMaxMeta ||
-        sizeof(SnapHeader) + hdr.meta_bytes > hdr.entry_data_off ||
-        hdr.entry_data_off > hdr.ckpt_data_off ||
-        hdr.ckpt_data_off > (uint64_t)file_size - sizeof(SnapFooter)) {
-        RAD_WARN("kv snap: %s section bounds invalid; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (hdr.n_entries > ((hdr.ckpt_data_off - hdr.entry_data_off) / (uint64_t)hdr.entry_bytes)) {
-        RAD_WARN("kv snap: %s entry payload bounds invalid; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (hdr.n_ckpts > 0 &&
-        (hdr.ckpt_bytes <= 0 ||
-         hdr.n_ckpts > (((uint64_t)file_size - sizeof(SnapFooter) - hdr.ckpt_data_off) /
-                        (uint64_t)hdr.ckpt_bytes))) {
-        RAD_WARN("kv snap: %s checkpoint payload bounds invalid; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-
-    std::vector<uint8_t> mbuf((size_t)hdr.meta_bytes);
-    if (hdr.meta_bytes > 0 &&
-        df.read_at(mbuf.data(), (int64_t)sizeof(SnapHeader), (int64_t)mbuf.size()) != RAD_OK) {
-        RAD_WARN("kv snap: %s failed reading metadata; starting cold", path.c_str());
-        return RAD_E_IO;
-    }
-    uint64_t cksum = 1469598103934665603ull;
-    kvsnap_hash_bytes(&cksum, mbuf.data(), mbuf.size());
-    if (cksum != hdr.meta_checksum) {
-        RAD_WARN("kv snap: %s metadata checksum mismatch; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-
-    BufReader mr{ mbuf.data(), mbuf.size(), 0 };
-    ps->entries.resize((size_t)hdr.n_entries);
-    for (size_t i = 0; i < ps->entries.size(); ++i) {
-        LoadEntry& e = ps->entries[i];
-        e.file_off = hdr.entry_data_off + (uint64_t)i * (uint64_t)hdr.entry_bytes;
-        e.tokens.resize((size_t)hdr.block_size);
-        if (!mr.get(&e.key.hi) || !mr.get(&e.key.lo) || !mr.get(&e.depth) ||
-            !mr.get(&e.age_ns) || !mr.get(&e.n_children) ||
-            !mr.get_bytes(e.tokens.data(), e.tokens.size() * sizeof(int32_t))) {
-            RAD_WARN("kv snap: %s corrupt entry table; starting cold", path.c_str());
-            return RAD_E_FORMAT;
-        }
-    }
-    ps->ckpts.resize((size_t)hdr.n_ckpts);
-    for (size_t i = 0; i < ps->ckpts.size(); ++i) {
-        LoadCkpt& c = ps->ckpts[i];
-        c.file_off = hdr.ckpt_data_off + (uint64_t)i * (uint64_t)hdr.ckpt_bytes;
-        if (!mr.get(&c.prefix.hi) || !mr.get(&c.prefix.lo) || !mr.get(&c.session_idx) ||
-            !mr.get(&c.pos) || !mr.get(&c.age_ns) || !mr.get(&c.used) ||
-            !mr.get(&c.made) || !mr.get(&c.resumed)) {
-            RAD_WARN("kv snap: %s corrupt checkpoint table; starting cold", path.c_str());
-            return RAD_E_FORMAT;
-        }
-    }
-    ps->sessions.resize((size_t)hdr.n_sessions);
-    if (!read_sessions(mr, &ps->sessions, path)) return RAD_E_FORMAT;
-    if (mr.off != mr.n) {
-        RAD_WARN("kv snap: %s trailing metadata bytes; starting cold", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    ps->version       = (int)kVersion;
-    ps->has_sums      = false;
-    ps->saved_wall_ns = hdr.saved_wall_ns;
-    ps->meta_bytes    = hdr.meta_bytes;
-    return RAD_OK;
-}
-
-/* (local) The v2 layout: the newest valid superblock, its index, every record's extent. */
-int parse_v2(const std::string& path, const KvSnapMeta& meta, DirectFile& df, int64_t file_size,
+/* (local) The v3 layout: the newest valid superblock, its index, every record's extent. */
+int parse_v3(const std::string& path, const KvSnapMeta& meta, DirectFile& df, int64_t file_size,
              Parsed* ps) {
     if (file_size < (int64_t)kSuperArea) {
         RAD_WARN("kv snap: %s is truncated (%lld bytes); starting cold",
@@ -1575,7 +1451,7 @@ int parse_v2(const std::string& path, const KvSnapMeta& meta, DirectFile& df, in
 
     BufReader mr{ ib.ptr, (size_t)sb.index_bytes, 0 };
     IdxHead h{};
-    if (!mr.get(&h) || h.magic != kMagicIdx || h.version != kVersion2 || h.gen != sb.gen) {
+    if (!mr.get(&h) || h.magic != kMagicIdx || h.version != kVersion3 || h.gen != sb.gen) {
         RAD_WARN("kv snap: %s index header invalid; starting cold", path.c_str());
         return RAD_E_FORMAT;
     }
@@ -1631,7 +1507,7 @@ int parse_v2(const std::string& path, const KvSnapMeta& meta, DirectFile& df, in
         RAD_WARN("kv snap: %s trailing index bytes; starting cold", path.c_str());
         return RAD_E_FORMAT;
     }
-    ps->version       = (int)kVersion2;
+    ps->version       = (int)kVersion3;
     ps->has_sums      = true;
     ps->saved_wall_ns = sb.saved_wall_ns;
     ps->meta_bytes    = sb.index_bytes;
@@ -1674,21 +1550,28 @@ int kvsnap_load(const std::string& path,
         return RAD_E_FORMAT;
     }
 
-    /* (local) Dispatch on the version after the shared magic. A v2 superblock sits in slot
-     * gen % 2, so a fresh gen 1 file has zeros at offset 0 and its superblock at 4096. */
+    /* (local) Dispatch on the version after the shared magic. A v3 superblock sits in slot
+     * gen % 2, so a fresh gen 1 file has zeros at offset 0 and its superblock at 4096.
+     * Older v1 and v2 files start cold and let the next save write a full v3 file. */
     uint32_t head[2] = { 0, 0 }, head1[2] = { 0, 0 };
     if (df.read_at(head, 0, (int64_t)sizeof(head)) != RAD_OK) return RAD_E_IO;
     if (file_size >= (int64_t)(kSuperSlot + sizeof(head1)) &&
         df.read_at(head1, (int64_t)kSuperSlot, (int64_t)sizeof(head1)) != RAD_OK)
         return RAD_E_IO;
-    const bool v2 = (head[0] == kMagicHead && head[1] == kVersion2) ||
-                    (head1[0] == kMagicHead && head1[1] == kVersion2);
+    const bool v3 = (head[0] == kMagicHead && head[1] == kVersion3) ||
+                    (head1[0] == kMagicHead && head1[1] == kVersion3);
+    const uint32_t old_v =
+        (head[0] == kMagicHead && (head[1] == kVersion1 || head[1] == kVersion2))    ? head[1]
+        : (head1[0] == kMagicHead && (head1[1] == kVersion1 || head1[1] == kVersion2)) ? head1[1]
+                                                                                     : 0u;
     Parsed ps;
     int prc = RAD_E_FORMAT;
-    if (head[0] == kMagicHead && head[1] == kVersion) {
-        prc = parse_v1(path, meta, df, file_size, &ps);
-    } else if (v2) {
-        prc = parse_v2(path, meta, df, file_size, &ps);
+    if (v3) {
+        prc = parse_v3(path, meta, df, file_size, &ps);
+    } else if (old_v != 0u) {
+        if (state) state->source_version = (int)old_v;
+        RAD_WARN("kv snap: %s is older format v%u (expected v%u); starting cold",
+                 path.c_str(), old_v, kVersion3);
     } else {
         RAD_WARN("kv snap: %s header/footer invalid or truncated; starting cold", path.c_str());
     }
@@ -1868,8 +1751,8 @@ int kvsnap_load(const std::string& path,
         payload_bytes += ckpt_bytes;
     }
 
-    /* (local) v2 reads more, smaller spans after many delta saves. */
-    const size_t kMaxReaders = ps.version == (int)kVersion2 ? 8 : 4;
+    /* (local) v3 reads more, smaller spans after many delta saves. */
+    const size_t kMaxReaders = 8;
     const size_t n_workers = (payload_bytes >= (4ll << 20) && spans.size() > 1)
                                  ? std::min(kMaxReaders, spans.size())
                                  : 1;
@@ -2004,7 +1887,7 @@ int kvsnap_load(const std::string& path,
      * invalid, so the next save is a full v2 save. */
     if (state) {
         state->source_version = ps.version;
-        if (ps.version == (int)kVersion2) {
+        if (ps.version == (int)kVersion3) {
             const uint64_t es = ps.sb.entry_stride, cs = ps.sb.ckpt_stride;
             state->valid      = true;
             state->gen        = ps.sb.gen;
@@ -2040,9 +1923,9 @@ int kvsnap_load(const std::string& path,
         out->skipped_capacity = skipped_cap;
         out->spans            = (int64_t)spans.size();
         out->version          = ps.version;
-        out->gen              = ps.version == (int)kVersion2 ? ps.sb.gen : 0;
-        out->written_total    = ps.version == (int)kVersion2 ? (int64_t)ps.written_total : 0;
-        out->file_bytes       = ps.version == (int)kVersion2 ? (int64_t)ps.sb.file_bytes : file_size;
+        out->gen              = ps.version == (int)kVersion3 ? ps.sb.gen : 0;
+        out->written_total    = ps.version == (int)kVersion3 ? (int64_t)ps.written_total : 0;
+        out->file_bytes       = ps.version == (int)kVersion3 ? (int64_t)ps.sb.file_bytes : file_size;
         out->seconds          = (double)(rad_mono_ns() - t0) * 1e-9;
     }
     return RAD_OK;

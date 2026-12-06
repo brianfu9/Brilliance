@@ -10638,7 +10638,7 @@ std::vector<BlockHash> gen1_content(SnapRig& r) {
 
 }  /* namespace */
 
-TEST(kvsnap_v2_round_trip) {
+TEST(kvsnap_v3_round_trip) {
     if (!host_backend_or_skip("kvsnap host arena")) return;
     /* The stripe checksum takes a tail that is not a multiple of 64 and folds the length. */
     {
@@ -10655,19 +10655,20 @@ TEST(kvsnap_v2_round_trip) {
     SnapRig r1;
     REQUIRE_EQ(r1.build(), RAD_OK);
     REQUIRE_EQ(gen1_content(r1).size(), 8u);
-    const std::string path = snap_tmp("v2rt");
+    const std::string path = snap_tmp("v3rt");
     KvSnapState st;
     KvSnapResult saved{};
     REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &saved, &st), RAD_OK);
     CHECK_EQ(saved.full_reason, std::string("no-state"));
     CHECK_EQ(saved.gen, 1ull);
+    CHECK_EQ(saved.version, 3);
     CHECK_EQ(saved.entries, 8ll);
     CHECK_EQ(saved.ckpts, 2ll);
     CHECK(st.valid);
     CHECK_EQ(st.gen, 1ull);
     CHECK_EQ(st.synced_entries.size(), 8u);
     CHECK_EQ(st.synced_ckpts.size(), 2u);
-    CHECK_EQ(file_u32(path, 4096 + 4), 2u);                    /* version 2, gen 1 in slot 1 */
+    CHECK_EQ(file_u32(path, 4096 + 4), 3u);                    /* version 3, gen 1 in slot 1 */
     CHECK_EQ((int64_t)std::filesystem::file_size(path), saved.file_bytes);
 
     SnapRig r2;
@@ -10675,7 +10676,7 @@ TEST(kvsnap_v2_round_trip) {
     KvSnapState st2;
     KvSnapResult loaded{};
     REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &loaded, &st2), RAD_OK);
-    CHECK_EQ(loaded.version, 2);
+    CHECK_EQ(loaded.version, 3);
     CHECK_EQ(loaded.gen, 1ull);
     CHECK_EQ(loaded.entries, 8ll);
     CHECK_EQ(loaded.ckpts, 2ll);
@@ -10982,111 +10983,70 @@ TEST(kvsnap_torn_super_falls_back) {
     std::filesystem::remove(path, ec);
 }
 
-/* A v1 file as the pre-v2 writer laid it out: header, metadata, packed payloads, footer. */
-static void write_v1_snapshot(const std::string& path, const KvSnapMeta& meta,
-                              const std::vector<int32_t>& tokens,
-                              const std::vector<BlockHash>& hs, const std::vector<uint8_t>& fills) {
-    struct V1Header {
-        uint32_t magic, version;
-        uint64_t fingerprint, saved_wall_ns;
-        int64_t  block_size, entry_bytes, ckpt_bytes, checkpoint_interval;
-        uint64_t n_entries, n_ckpts, n_sessions, meta_bytes, meta_checksum;
-        uint64_t entry_data_off, ckpt_data_off, total_bytes, reserved;
-    };
-    static_assert(sizeof(V1Header) == 128, "v1 header");
-    std::vector<uint8_t> m;
-    auto put = [&](const void* p, size_t n) {
-        const uint8_t* b = static_cast<const uint8_t*>(p);
-        m.insert(m.end(), b, b + n);
-    };
-    for (size_t i = 0; i < hs.size(); ++i) {
-        const int64_t depth = (int64_t)i;
-        const uint64_t age = 0;
-        const uint8_t kids = 1;
-        put(&hs[i].hi, 8); put(&hs[i].lo, 8); put(&depth, 8); put(&age, 8); put(&kids, 1);
-        put(tokens.data() + i * (size_t)meta.block_size, (size_t)meta.block_size * 4);
-    }
-    {
-        const uint64_t sidx = 1, zero = 0;
-        const int64_t ntok = (int64_t)hs.size() * meta.block_size;
-        const uint32_t llen = 2, clen = (uint32_t)hs.size();
-        put(&sidx, 8); put(&ntok, 8); put(&zero, 8); put(&zero, 8);
-        put(&llen, 4); put("v1", 2); put(&clen, 4);
-        for (const BlockHash& h : hs) { put(&h.hi, 8); put(&h.lo, 8); }
-    }
-    uint64_t ck = 1469598103934665603ull;
-    kvsnap_hash_bytes(&ck, m.data(), m.size());
-    V1Header h{};
-    h.magic = 0x53564B52u;
-    h.version = 1;
-    h.fingerprint = meta.fingerprint;
-    h.saved_wall_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::system_clock::now().time_since_epoch()).count();
-    h.block_size = meta.block_size;
-    h.entry_bytes = meta.entry_bytes;
-    h.ckpt_bytes = meta.ckpt_bytes;
-    h.checkpoint_interval = meta.checkpoint_interval;
-    h.n_entries = hs.size();
-    h.n_sessions = 1;
-    h.meta_bytes = m.size();
-    h.meta_checksum = ck;
-    h.entry_data_off = round4k(128 + m.size());
-    h.ckpt_data_off = round4k(h.entry_data_off + hs.size() * (uint64_t)meta.entry_bytes);
-    h.total_bytes = h.ckpt_data_off + 16;
-    std::vector<uint8_t> file((size_t)h.total_bytes, 0);
-    std::memcpy(file.data(), &h, sizeof h);
-    std::memcpy(file.data() + 128, m.data(), m.size());
-    for (size_t i = 0; i < hs.size(); ++i)
-        std::memset(file.data() + h.entry_data_off + i * (uint64_t)meta.entry_bytes, fills[i],
-                    (size_t)meta.entry_bytes);
-    const uint32_t fmagic = 0x524B5653u, fver = 1;
-    std::memcpy(file.data() + h.total_bytes - 16, &fmagic, 4);
-    std::memcpy(file.data() + h.total_bytes - 12, &fver, 4);
-    std::memcpy(file.data() + h.total_bytes - 8, &h.total_bytes, 8);
-    FILE* fp = std::fopen(path.c_str(), "wb");
-    CHECK(fp != nullptr);
-    if (!fp) return;
-    CHECK_EQ(std::fwrite(file.data(), 1, file.size(), fp), file.size());
-    std::fclose(fp);
-}
-
-TEST(kvsnap_v1_file_loads_then_saves_v2) {
+TEST(kvsnap_v2_file_goes_cold_then_saves_v3) {
     if (!host_backend_or_skip("kvsnap host arena")) return;
-    const std::string path = snap_tmp("v1");
+    const std::string path = snap_tmp("v2old");
+    {
+        /* Hand-crafted v2 superblock in slot 1 (gen 1) — v3 reader rejects v2 and starts cold. */
+        std::vector<uint8_t> buf(8192, 0);
+        const uint32_t magic = 0x53564B52u, ver = 2u;
+        const uint64_t gen = 1ull;
+        std::memcpy(buf.data() + 4096, &magic, 4);
+        std::memcpy(buf.data() + 4096 + 4, &ver, 4);
+        std::memcpy(buf.data() + 4096 + 8, &gen, 8);
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        REQUIRE(fp != nullptr);
+        CHECK_EQ(std::fwrite(buf.data(), 1, buf.size(), fp), buf.size());
+        std::fclose(fp);
+    }
+
     SnapRig r;
     REQUIRE_EQ(r.build(), RAD_OK);
-    const auto tokens = tok_run(5000, 4 * 16);
-    const std::vector<BlockHash> hs = chain_of(tokens);
-    const std::vector<uint8_t> fills = { 0x41, 0x42, 0x43, 0x44 };
-    write_v1_snapshot(path, r.meta(), tokens, hs, fills);
-    std::unordered_map<BlockHash, uint8_t, BlockHashHash> pat;
-    for (size_t i = 0; i < hs.size(); ++i) pat[hs[i]] = fills[i];
-
     KvSnapState st;
     st.gen = 99;                                     /* a load replaces whatever was there */
     KvSnapResult l{};
-    REQUIRE_EQ(kvsnap_load(path, r.meta(), &r.f.pc, &r.t, r.f.ck.mem_arena(), &l, &st), RAD_OK);
-    CHECK_EQ(l.version, 1);
-    CHECK_EQ(l.entries, 4ll);
-    CHECK_EQ(l.sessions, 1ll);
+    CHECK_EQ(kvsnap_load(path, r.meta(), &r.f.pc, &r.t, r.f.ck.mem_arena(), &l, &st), RAD_E_FORMAT);
     CHECK(!st.valid);
-    CHECK_EQ(st.source_version, 1);
-    CHECK_EQ(r.matching(pat, {}), 4ll);
+    CHECK_EQ(st.source_version, 2);
+    CHECK_EQ(r.f.pc.size(), 0ll);
 
+    /* Next save after rejecting v2 writes a full v3 file with reason "old-version". */
+    REQUIRE_EQ(gen1_content(r).size(), 8u);
     KvSnapResult s{};
     REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s, &st), RAD_OK);
-    CHECK_EQ(s.full_reason, std::string("v1"));
+    CHECK_EQ(s.full_reason, std::string("old-version"));
     CHECK_EQ(s.gen, 1ull);
-    CHECK_EQ(file_u32(path, 4096 + 4), 2u);          /* gen 1's superblock: slot 1 % 2 */
+    CHECK_EQ(s.version, 3);
+    CHECK_EQ(file_u32(path, 4096 + 4), 3u);          /* gen 1's superblock: slot 1 % 2 */
     CHECK(st.valid);
 
     SnapRig r2;
     REQUIRE_EQ(r2.build(), RAD_OK);
     KvSnapResult l2{};
     REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l2), RAD_OK);
-    CHECK_EQ(l2.version, 2);
-    CHECK_EQ(l2.entries, 4ll);
-    CHECK_EQ(r2.matching(pat, {}), 4ll);
+    CHECK_EQ(l2.version, 3);
+    CHECK_EQ(l2.entries, 8ll);
+    CHECK_EQ(r2.matching(r.pat, r.cpat), 10ll);
+
+    /* v1 header at offset 0 is also rejected as older format. */
+    {
+        std::vector<uint8_t> buf(4096, 0);
+        const uint32_t magic = 0x53564B52u, ver = 1u;
+        std::memcpy(buf.data(), &magic, 4);
+        std::memcpy(buf.data() + 4, &ver, 4);
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        REQUIRE(fp != nullptr);
+        CHECK_EQ(std::fwrite(buf.data(), 1, buf.size(), fp), buf.size());
+        std::fclose(fp);
+    }
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(), RAD_OK);
+    KvSnapState st3;
+    CHECK_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), nullptr, &st3),
+             RAD_E_FORMAT);
+    CHECK(!st3.valid);
+    CHECK_EQ(st3.source_version, 1);
+
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }

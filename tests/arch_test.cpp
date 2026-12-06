@@ -15471,8 +15471,17 @@ TEST(qwen3asr_q_declares_w8a8_ffn_int8_head_and_bf16_attn_tower) {
     RadModelMeta meta = qwen3asr_meta();
     meta.quant = "w8a8";
     const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    /* The recipe quantises only the decoder FFN and the lm_head; attention (q/k/v/o) stays bf16.
+     * The v0.4.0 AttnQ reads a weight's stored encoding (unlike the old AttnBF16), so the bf16
+     * attention linears must declare a plain bf16 encoding to be read at bf16 (gemm_nt), the way
+     * every other mixed-precision arch test does. The audio tower and the norms declare weights
+     * directly (no LinearQ), so they need no encoding here. */
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
     RadBuilder b;
     b.encs = {
+        { "attn_q.weight",      plain }, { "attn_k.weight",      plain },
+        { "attn_v.weight",      plain }, { "attn_qkv.weight",    plain },
+        { "attn_output.weight", plain },
         { "ffn_gate_up.weight", w8 },
         { "ffn_down.weight",    w8 },
         { "output.weight",      w8 },

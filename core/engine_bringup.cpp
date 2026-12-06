@@ -7009,10 +7009,21 @@ int Engine::configure_kv() {
 
             /* (local) Save-on-unload / load-on-bringup KV prefix cache snapshot. */
             if (!cfg_.prefix_cache_file.empty()) {
-                if (!T.host_on()) {
+                if (ppc_) {
+                    RAD_WARN("kv snap: --prefix-cache-file %s disabled under process-per-card",
+                             cfg_.prefix_cache_file.c_str());
+                    kvsnap_meta_ = {};
+                } else if (!T.host_on()) {
                     RAD_WARN("kv snap: --prefix-cache-file %s ignored because the host tier "
                              "(--prefix-cache-mib) is off", cfg_.prefix_cache_file.c_str());
                 } else {
+                    const bool disk_ckpt = ck_store_.enabled() && ck_store_.disk_mode();
+                    const int64_t snap_ck_bytes = disk_ckpt ? 0 : ck_slot_bytes;
+                    if (disk_ckpt) {
+                        RAD_WARN("kv snap: --checkpoint-dir (disk mode) is active; saving entries "
+                                 "and sessions only (no checkpoints in %s)",
+                                 cfg_.prefix_cache_file.c_str());
+                    }
                     uint64_t fp = 1469598103934665603ull;
                     kvsnap_hash_i64(&fp, (int64_t)kvsnap_hash_model(cfg_.model));
                     kvsnap_hash_str(&fp, meta_.arch_id ? meta_.arch_id : "");
@@ -7040,16 +7051,16 @@ int Engine::configure_kv() {
                             kvsnap_hash_i64(&fp, gp->replicated ? 1 : 0);
                         }
                     }
-                    kvsnap_hash_i64(&fp, ck_slot_bytes);
+                    kvsnap_hash_i64(&fp, snap_ck_bytes);
                     for (const auto& rk : ranks_)
-                        kvsnap_hash_i64(&fp, rk->kv.checkpoint_bytes());
+                        kvsnap_hash_i64(&fp, disk_ckpt ? 0 : rk->kv.checkpoint_bytes());
                     kvsnap_hash_v040_layout(&fp, ranks_[0]->kv.checkpoint_dtype(),
                                             cfg_.state_cache_dtype, ranks_[0]->kv.plans());
 
                     kvsnap_meta_.fingerprint         = fp;
                     kvsnap_meta_.block_size          = ranks_[0]->prefix.block_size();
                     kvsnap_meta_.entry_bytes         = slot_bytes;
-                    kvsnap_meta_.ckpt_bytes          = ck_slot_bytes;
+                    kvsnap_meta_.ckpt_bytes          = snap_ck_bytes;
                     kvsnap_meta_.checkpoint_interval = geo_.checkpoint_interval;
                     kvsnap_meta_.ttl_s               = cfg_.prefix_cache_ttl;
                     kvsnap_meta_.ckpt_tips           = cfg_.prefix_cache_file_tips;
@@ -7063,7 +7074,7 @@ int Engine::configure_kv() {
                                      (long long)p.window_blocks, humanb(p.bytes_per_block).c_str(),
                                      humanb(p.window_blocks * p.bytes_per_block).c_str(),
                                      p.win_snap ? "in the slot" : "not in the slot",
-                                     humanb(ck_slot_bytes).c_str());
+                                     humanb(snap_ck_bytes).c_str());
                     RAD_INFO("kv snap: file keeps %s checkpoints; full rewrite above %lld %% of "
                              "live bytes", cfg_.prefix_cache_file_tips ? "chain-tip" : "all",
                              (long long)cfg_.prefix_cache_file_compact_pct);

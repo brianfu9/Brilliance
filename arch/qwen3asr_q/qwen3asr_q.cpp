@@ -172,6 +172,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
+    Geom g_attn = g;
+    g_attn.w_bf16 = true;
     AttnQ::Wire aw{};
     aw.x = m.b_x; aw.h = m.a_h; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.attn.x = m.b_attn;
     MlpQ::Wire mw{};
@@ -190,7 +192,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight", lp, li);
         as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight", lp, li);
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv));
-        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv, g.head_dim, aw, as));
+        RAD_ARCH_TRY(lay.attn.declare(b, nm, g_attn, (int)l, m.kv, g.head_dim, aw, as));
         MlpQ::Src ms{};
         ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", lp, li);
         ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            lp, li);

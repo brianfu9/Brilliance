@@ -367,6 +367,24 @@ void kvsnap_hash_i64(uint64_t* h, int64_t v) {
     kvsnap_hash_bytes(h, &v, sizeof(v));
 }
 
+void kvsnap_hash_v040_layout(uint64_t* fp,
+                             uint32_t checkpoint_dtype,
+                             const std::string& state_cache_dtype,
+                             const std::vector<KVGroupPlan>& plans) {
+    kvsnap_hash_i64(fp, kKvSnapCompatEpoch);
+    kvsnap_hash_i64(fp, (int64_t)checkpoint_dtype);
+    kvsnap_hash_str(fp, state_cache_dtype);
+    kvsnap_hash_i64(fp, (int64_t)plans.size());
+    for (const KVGroupPlan& p : plans) {
+        kvsnap_hash_i64(fp, (int64_t)p.kind);
+        kvsnap_hash_i64(fp, p.bytes_per_state);
+        kvsnap_hash_i64(fp, p.n_layers);
+        kvsnap_hash_i64(fp, p.win_snap ? 1 : 0);
+        kvsnap_hash_i64(fp, p.window_blocks);
+        kvsnap_hash_i64(fp, p.drafter ? 1 : 0);
+    }
+}
+
 uint64_t kvsnap_hash_model(const std::string& path) {
     namespace fs = std::filesystem;
     if (path.empty()) return 0;

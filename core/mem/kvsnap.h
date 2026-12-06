@@ -13,6 +13,7 @@
 #pragma once
 
 #include "mem/hostarena.h"
+#include "mem/kv.h"
 #include "mem/kvtier.h"
 #include "mem/prefix.h"
 #include "rad_core.h"
@@ -112,6 +113,17 @@ uint64_t kvsnap_hash_model(const std::string& path);
 void kvsnap_hash_bytes(uint64_t* h, const void* data, size_t len);
 void kvsnap_hash_str(uint64_t* h, const std::string& s);
 void kvsnap_hash_i64(uint64_t* h, int64_t v);
+
+/* Hand-bumped epoch for KV/state numerical compatibility; bump when a kernel change alters
+ * rounding without changing tensor geometry. Do NOT hash RAD_VERSION. */
+inline constexpr int64_t kKvSnapCompatEpoch = 1;
+
+/* Hash v0.4.0 KV/checkpoint layout fields into `fp`: compat epoch, checkpoint_dtype,
+ * state_cache_dtype, and per-plan kind / bytes_per_state / drafter-window layout. */
+void kvsnap_hash_v040_layout(uint64_t* fp,
+                             uint32_t checkpoint_dtype,
+                             const std::string& state_cache_dtype,
+                             const std::vector<KVGroupPlan>& plans);
 
 /* Atomically save live host entries, valid checkpoints, and sessions to `path`.
  * If 0 entries and 0 checkpoints remain, removes any stale `path` and returns RAD_OK.

@@ -7043,6 +7043,8 @@ int Engine::configure_kv() {
                     kvsnap_hash_i64(&fp, ck_slot_bytes);
                     for (const auto& rk : ranks_)
                         kvsnap_hash_i64(&fp, rk->kv.checkpoint_bytes());
+                    kvsnap_hash_v040_layout(&fp, ranks_[0]->kv.checkpoint_dtype(),
+                                            cfg_.state_cache_dtype, ranks_[0]->kv.plans());
 
                     kvsnap_meta_.fingerprint         = fp;
                     kvsnap_meta_.block_size          = ranks_[0]->prefix.block_size();

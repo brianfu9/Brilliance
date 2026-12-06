@@ -3626,6 +3626,10 @@ void Engine::prefix_file_save() {
 /* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Saves what is already
  * in the host tier under the scheduler's lock without touching the step loop's device copy pump. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
+    if (!cfg_.prefix_cache_file.empty()) {
+        if (why) *why = "kvsnap owns the prefix cache file";
+        return RAD_E_UNSUPPORTED;
+    }
     const std::string target = path.empty() ? cfg_.prefix_cache_save : path;
     if (target.empty()) {
         if (why) *why = "no path given and --prefix-cache-save is not configured";

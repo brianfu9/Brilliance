@@ -7158,6 +7158,11 @@ std::string Engine::at_now() const { return startup_at(startup_begin_ns_, rad_mo
 
 int Engine::start() {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    if (!cfg_.prefix_cache_file.empty() && !cfg_.prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-file (kvsnap) and --prefix-cache-save write the same cache two "
+                "ways; give one");
+        return RAD_E_INVAL;
+    }
     std::unique_lock<std::mutex> bringup(g_bringup_mu);
     bringup_lk_ = &bringup;
     struct Forget { std::unique_lock<std::mutex>*& p; ~Forget() { p = nullptr; } } forget{ bringup_lk_ };

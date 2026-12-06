@@ -1969,6 +1969,12 @@ int config_parse(int argc, char** argv, Config* c) {
         return RAD_E_INVAL;
     }
 
+    if (!c->prefix_cache_file.empty() && !c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-file (kvsnap) and --prefix-cache-save write the same cache two "
+                "ways; give one");
+        return RAD_E_INVAL;
+    }
+
     /* The keyless remote switch exists for a server with no key; with one, the guards it relaxes
      * are not in play and the combination is a misunderstanding, so say so and stop. */
     if (c->keyless_remote_access && !c->api_key.empty()) {

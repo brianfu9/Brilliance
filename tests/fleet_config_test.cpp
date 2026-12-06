@@ -530,7 +530,7 @@ TEST(fleet_keys_on_a_model) {
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
     /* (local) preempts: false unless the file sets it; a boolean only. */
-    CHECK(!m.preempts);
+    CHECK(!fc.models[0].preempts);
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    preempts: true\n", &fc), RAD_OK);
     CHECK(fc.models[0].preempts);
     CHECK_EQ(yload("defaults: {preempts: true}\nmodels:\n  q: {model: /m/q.rad, preempts: false}\n", &fc), RAD_OK);

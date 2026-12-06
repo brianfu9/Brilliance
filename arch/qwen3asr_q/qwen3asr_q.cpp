@@ -73,7 +73,11 @@ using qwen3asr_tower::AudioTower;
 
 /* ============================== THE DECODER ============================== */
 struct Layer {
-    AttnQ attn;   /* bf16 attention (the recipe leaves q/k/v/o bf16); LinearQ probes each weight */
+    /* bf16 attention over SPLIT q/k/v linears (blk.N.attn_q/attn_k/attn_v.weight), the names the
+     * shipped qwen3asr-1p7-w8a8.rad stores (it was converted by the old split AttnBF16 block). The
+     * recipe leaves q/k/v/o bf16. A fused attn_qkv would ask the container for a weight it does
+     * not hold. */
+    AttnQ attn;
     MlpQ  mlp;    /* W8A8 int8 FFN (recipe: ffn_gate_up/ffn_down are i8) */
 };
 
@@ -81,7 +85,7 @@ struct Model {
     Names nm{""};
     Geom  g{};
     rad_kvgroup kv = 0;
-    rad_buf b_x = 0, b_qkv = 0, b_q = 0, b_k = 0, b_attn = 0;
+    rad_buf b_x = 0, b_q = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gate_up = 0, b_hout = 0, b_logits = 0;
     ActQ    a_h{}, a_ffn{};
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
@@ -133,9 +137,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.a_h.x     = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
     RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, /*i8=*/true, /*fp8_pair=*/true,
                                   /*i8_group=*/RAD_SCALE_GROUP));
-    m.b_qkv     = decl_b(b, nm.f("attn_qkv"), g.act_dtype, {g.max_tok, g.q_dim() + 2 * g.kv_dim()});
     m.b_q       = decl_b(b, nm.f("attn_q"),   g.act_dtype, {g.max_tok, g.q_dim()});
     m.b_k       = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, g.kv_dim()});
+    m.b_v       = decl_b(b, nm.f("attn_v"),   g.act_dtype, {g.max_tok, g.kv_dim()});
     m.b_attn    = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, g.q_dim()});
     m.b_gate_up = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.a_ffn.x   = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
@@ -172,10 +176,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
+    /* Attention is a bf16 block inside a W8A8 model: its own Geom says so (w_bf16), so its norm
+     * writes only the bf16 plane of `h` and its linears run `gemm_nt` over it. aw.qkv = 0 with
+     * aw.v set selects AttnQ's split q/k/v path. The FFN keeps `g` and the full ActQ `a_h`. */
     Geom g_attn = g;
     g_attn.w_bf16 = true;
     AttnQ::Wire aw{};
-    aw.x = m.b_x; aw.h.x = m.a_h.x; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.attn.x = m.b_attn;
+    aw.x = m.b_x; aw.h.x = m.a_h.x; aw.qkv = 0;
+    aw.q = m.b_q; aw.k = m.b_k; aw.v = m.b_v; aw.attn.x = m.b_attn;
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
     m.layers.resize((size_t)g.n_layer);

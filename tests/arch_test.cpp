@@ -15472,16 +15472,15 @@ TEST(qwen3asr_q_declares_w8a8_ffn_int8_head_and_bf16_attn_tower) {
     meta.quant = "w8a8";
     const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     /* The recipe quantises only the decoder FFN and the lm_head; attention (q/k/v/o) stays bf16.
-     * The v0.4.0 AttnQ reads a weight's stored encoding (unlike the old AttnBF16), so the bf16
-     * attention linears must declare a plain bf16 encoding to be read at bf16 (gemm_nt), the way
-     * every other mixed-precision arch test does. The audio tower and the norms declare weights
-     * directly (no LinearQ), so they need no encoding here. */
+     * The encodings mirror qwen3asr-1p7-w8a8.rad exactly: split bf16 attn_q/attn_k/attn_v (the
+     * container has NO fused attn_qkv), so a declare that asks for attn_qkv fails here as it
+     * does at load. The audio tower and the norms declare weights directly (no LinearQ), so they
+     * need no encoding here. */
     const RadEncoding plain = rad_enc_plain(RAD_BF16);
     RadBuilder b;
     b.encs = {
         { "attn_q.weight",      plain }, { "attn_k.weight",      plain },
-        { "attn_v.weight",      plain }, { "attn_qkv.weight",    plain },
-        { "attn_output.weight", plain },
+        { "attn_v.weight",      plain }, { "attn_output.weight", plain },
         { "ffn_gate_up.weight", w8 },
         { "ffn_down.weight",    w8 },
         { "output.weight",      w8 },
@@ -15501,6 +15500,24 @@ TEST(qwen3asr_q_declares_w8a8_ffn_int8_head_and_bf16_attn_tower) {
     const RecWeight* head = find_w(b, "output.weight");
     REQUIRE(head != nullptr);
     CHECK_EQ(head->d.dtype, (uint32_t)RAD_I8);
+
+    /* The decoder's attention names are the container's: split q/k/v, never a fused qkv. */
+    for (int l = 0; l < 2; ++l) {
+        for (const char* p : { "attn_q", "attn_k", "attn_v", "attn_output" }) {
+            const RecWeight* aw = find_w(b, "blk." + std::to_string(l) + "." + p + ".weight");
+            REQUIRE(aw != nullptr);
+            CHECK_EQ(aw->d.dtype, (uint32_t)RAD_BF16);
+        }
+        CHECK(find_w(b, "blk." + std::to_string(l) + ".attn_qkv.weight") == nullptr);
+    }
+    /* bf16 attention runs gemm_nt (q, k, v, o per layer, K = n_embd 2048); the only quantised
+     * GEMMs are the W8A8 ones, and nothing falls back to fp8. */
+    int attn_bf16 = 0;
+    for (const RecOp& op : b.ops) {
+        if (op.op == "gemm_nt" && pint(&op, "K") == 2048) ++attn_bf16;
+        if (op.op == "gemm_nt_q") CHECK_EQ(pstr(&op, "dtype"), std::string("i8a8"));
+    }
+    CHECK_EQ(attn_bf16, 8);
 
     RadBatch batch = decode_batch();
     RadCtx run{}; run.b = &b; run.batch = &batch;

@@ -2242,4 +2242,16 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
 }
 
+TEST(prefix_cache_file_and_save_are_mutually_exclusive) {
+    CHECK_EQ(parse_fresh({ "--prefix-cache-file", "/tmp/a.kvsnap",
+                           "--prefix-cache-save", "/tmp/b.pcs" }),
+             RAD_E_INVAL);
+    Config c1;
+    CHECK_EQ(parse({ "--prefix-cache-file", "/tmp/a.kvsnap" }, &c1), RAD_OK);
+    CHECK_EQ(c1.prefix_cache_file, std::string("/tmp/a.kvsnap"));
+    Config c2;
+    CHECK_EQ(parse({ "--prefix-cache-save", "/tmp/b.pcs" }, &c2), RAD_OK);
+    CHECK_EQ(c2.prefix_cache_save, std::string("/tmp/b.pcs"));
+}
+
 RAD_TEST_MAIN()

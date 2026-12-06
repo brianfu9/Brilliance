@@ -11526,6 +11526,307 @@ TEST(kvsnap_mark_skips_reinserted_slot) {
     std::filesystem::remove(path, ec);
 }
 
+TEST(kvsnap_v3_file_is_rejected_by_a_v2_reader) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    /* Mirrors v0.3.3 kvsnap_load dispatch: head[1] in {1, 2} at offset 0 or 4096. */
+    auto v2_reader_accepts = [](const std::string& p) {
+        const uint32_t m0 = file_u32(p, 0), v0 = file_u32(p, 4);
+        const uint32_t m1 = file_u32(p, 4096), v1 = file_u32(p, 4096 + 4);
+        const bool ok0 = (m0 == 0x53564B52u && (v0 == 1u || v0 == 2u));
+        const bool ok1 = (m1 == 0x53564B52u && (v1 == 1u || v1 == 2u));
+        return ok0 || ok1;
+    };
+
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r).size(), 8u);
+    const std::string path = snap_tmp("v3rej");
+    KvSnapState st;
+    KvSnapResult s1{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s1, &st), RAD_OK);
+    CHECK_EQ(s1.gen, 1ull);
+    CHECK(!v2_reader_accepts(path));
+
+    r.mark(st);
+    r.add_chain(2, 12000, 2, 0x30);
+    KvSnapResult s2{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &s2, &st), RAD_OK);
+    CHECK_EQ(s2.gen, 2ull);
+    CHECK(!v2_reader_accepts(path));
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_checkpoint_dtype_changes_the_fingerprint) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r1, r2;
+    REQUIRE_EQ(r1.build(), RAD_OK);
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r1).size(), 8u);
+
+    auto make_fp = [](uint32_t ck_dtype, const std::string& state_dtype,
+                      const std::vector<KVGroupPlan>& plans) {
+        uint64_t fp = 1469598103934665603ull;
+        kvsnap_hash_v040_layout(&fp, ck_dtype, state_dtype, plans);
+        return fp;
+    };
+    const uint64_t fp_bf16 = make_fp(RAD_BF16, "f32", r1.f.kv.plans());
+    const uint64_t fp_f16  = make_fp(RAD_F16,  "f32", r2.f.kv.plans());
+    CHECK(fp_bf16 != fp_f16);
+    CHECK(fp_bf16 != make_fp(RAD_BF16, "bf16", r1.f.kv.plans()));
+    {
+        auto plans_win = r1.f.kv.plans();
+        KVGroupPlan wp{};
+        wp.kind = RAD_KV_WINDOW;
+        wp.window_blocks = 8;
+        wp.win_snap = true;
+        wp.drafter = true;
+        plans_win.push_back(wp);
+        const uint64_t fp_win_on = make_fp(RAD_BF16, "f32", plans_win);
+        plans_win.back().win_snap = false;
+        const uint64_t fp_win_off = make_fp(RAD_BF16, "f32", plans_win);
+        CHECK(fp_win_on != fp_win_off);
+    }
+
+    const std::string path = snap_tmp("ckdtype");
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(fp_bf16), r1.f.pc, r1.t, r1.f.ck.mem_arena()), RAD_OK);
+    CHECK_EQ(kvsnap_load(path, r2.meta(fp_f16), &r2.f.pc, &r2.t, r2.f.ck.mem_arena()), RAD_E_FORMAT);
+    CHECK_EQ(r2.f.pc.size(), 0ll);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_disk_mode_saves_entries_without_checkpoints) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(), RAD_OK);
+    REQUIRE_EQ(gen1_content(r1).size(), 8u);
+
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        fmt("rad_kvsnap_disk_%lld", (long long)rad_mono_ns());
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    CheckpointStore disk_ck;
+    REQUIRE_EQ(disk_ck.open_disk(dir.string().c_str(), r1.ckpt_bytes, 4, 2, true, true), RAD_OK);
+    CHECK(disk_ck.disk_mode());
+    CHECK(disk_ck.mem_arena() == nullptr);
+
+    const std::string path = snap_tmp("diskmode");
+    KvSnapMeta m = r1.meta();
+    m.ckpt_bytes = 0;
+    KvSnapResult saved{};
+    REQUIRE_EQ(kvsnap_save(path, m, r1.f.pc, r1.t, disk_ck.mem_arena(), &saved), RAD_OK);
+    CHECK_EQ(saved.entries, 8ll);
+    CHECK_EQ(saved.ckpts, 0ll);
+    CHECK_EQ(saved.sessions, 1ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult loaded{};
+    REQUIRE_EQ(kvsnap_load(path, m, &r2.f.pc, &r2.t, disk_ck.mem_arena(), &loaded), RAD_OK);
+    CHECK_EQ(loaded.entries, 8ll);
+    CHECK_EQ(loaded.ckpts, 0ll);
+    CHECK_EQ(loaded.sessions, 1ll);
+    /* Linear model with 0 restored checkpoints: sweep_dead reclaims all unreachable blocks. */
+    CHECK(r2.f.pc.sweep_dead() > 0);
+    CHECK_EQ(r2.f.pc.size(), 0ll);
+
+    disk_ck.close();
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(kvsnap_load_sets_dead_pending) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(/*host_slots=*/16, /*ckpt_slots=*/4), RAD_OK);
+    const std::vector<BlockHash> hs = r1.add_chain(1, 14000, 8, 0x20);
+    REQUIRE_EQ(hs.size(), 8u);
+    r1.ckpt(1, 64, hs[3], 0x5A);
+
+    const std::string path = snap_tmp("deadpend");
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena()), RAD_OK);
+
+    /* Short host tier: capacity cut leaves blocks past the deepest checkpoint. */
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(/*host_slots=*/6, /*ckpt_slots=*/4), RAD_OK);
+    KvSnapResult l2{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l2), RAD_OK);
+    CHECK_EQ(l2.entries, 6ll);
+    CHECK_EQ(l2.skipped_capacity, 2ll);
+    /* begin_step() only runs sweep_dead() when dead_pending_ was set by kvsnap_load(). */
+    r2.f.pc.begin_step();
+    CHECK(r2.f.pc.size() < 6ll);
+
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(/*host_slots=*/6, /*ckpt_slots=*/4), RAD_OK);
+    REQUIRE_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena()), RAD_OK);
+    CHECK(r3.f.pc.sweep_dead() > 0);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_skips_lora_rows) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(), RAD_OK);
+    const std::vector<BlockHash> base_hs = r1.add_chain(1, 16000, 4, 0x10);
+    REQUIRE_EQ(base_hs.size(), 4u);
+    r1.ckpt(1, 64, base_hs[3], 0x5A);
+
+    /* Add a LoRA-served session (last_lora_slot = 0) with its own chain and checkpoint. */
+    const auto lora_toks = tok_run(17000, 4 * 16);
+    publish(r1.f, 2, lora_toks, (int64_t)lora_toks.size());
+    const std::vector<BlockHash> lora_hs = chain_of(lora_toks);
+    r1.t.note_session(2, lora_hs, (int64_t)lora_toks.size(), rad_mono_ns(), "lora-conv",
+                      /*lora_slot=*/0);
+    REQUIRE_EQ(r1.write_back(0x80), 4ll);
+    r1.ckpt(2, 64, lora_hs[3], 0x9B);
+
+    const std::string path = snap_tmp("lora");
+    KvSnapResult saved{};
+    REQUIRE_EQ(kvsnap_save(path, r1.meta(), r1.f.pc, r1.t, r1.f.ck.mem_arena(), &saved), RAD_OK);
+    CHECK_EQ(saved.entries, 4ll);
+    CHECK_EQ(saved.ckpts, 1ll);
+    CHECK_EQ(saved.sessions, 1ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult loaded{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &loaded), RAD_OK);
+    CHECK_EQ(loaded.entries, 4ll);
+    CHECK_EQ(loaded.ckpts, 1ll);
+    CHECK_EQ(loaded.sessions, 1ll);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_parcel_snapshot_rewrite_clears_synced) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    const std::vector<BlockHash> hs = gen1_content(r);
+    REQUIRE_EQ(hs.size(), 8u);
+
+    const std::string path = snap_tmp("parcel");
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    r.mark(st);
+
+    /* Parcel path: re-reserve the same prefix, write fresh bytes, commit. */
+    r.ckpt(1, 64, hs[3], 0xBB);
+
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.ckpts_new, 1ll);
+    CHECK_EQ(d.ckpts_reused, 1ll);
+    CHECK_EQ(d.entries_new, 0ll);
+    CHECK_EQ(d.entries_reused, 8ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena()), RAD_OK);
+    CHECK_EQ(r2.matching(r.pat, r.cpat), 10ll);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_retire_ckpt_slot_drops_the_record) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r;
+    REQUIRE_EQ(r.build(), RAD_OK);
+    const std::vector<BlockHash> hs = gen1_content(r);
+    REQUIRE_EQ(hs.size(), 8u);
+
+    const std::string path = snap_tmp("retire");
+    KvSnapState st;
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), nullptr, &st), RAD_OK);
+    r.mark(st);
+
+    int32_t drop_slot = -1;
+    {
+        std::vector<PrefixCache::SnapCkpt> cks;
+        r.f.pc.export_snap(nullptr, &cks);
+        for (const auto& c : cks)
+            if (c.prefix == hs[3]) drop_slot = c.slot;
+    }
+    REQUIRE(drop_slot >= 0);
+    r.f.pc.retire_ckpt_slot(drop_slot);
+
+    KvSnapResult d{};
+    REQUIRE_EQ(kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), &d, &st), RAD_OK);
+    CHECK_EQ(d.full_reason, std::string(""));
+    CHECK_EQ(d.ckpts, 1ll);
+    CHECK_EQ(st.ckpts.count(hs[3]), 0u);
+    CHECK_EQ(st.ckpts.count(hs[7]), 1u);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(), RAD_OK);
+    KvSnapResult l{};
+    REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+    CHECK_EQ(l.ckpts, 1ll);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_restore_respects_retention_and_drafter_floor) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    SnapRig r1;
+    REQUIRE_EQ(r1.build(/*host_slots=*/32, /*ckpt_slots=*/4), RAD_OK);
+    const std::vector<BlockHash> hs = r1.add_chain(1, 19000, 20, 0x10);
+    REQUIRE_EQ(hs.size(), 20u);
+    for (int64_t pos = 64; pos <= 256; pos += 64) {
+        r1.f.pc.begin_step();
+        r1.ckpt(1, pos, hs[(size_t)(pos / 16 - 1)], (uint8_t)(0x40 + pos / 64));
+    }
+
+    const std::string path = snap_tmp("floor");
+    KvSnapMeta m = r1.meta();
+    m.ckpt_tips = false;
+    KvSnapResult saved{};
+    REQUIRE_EQ(kvsnap_save(path, m, r1.f.pc, r1.t, r1.f.ck.mem_arena(), &saved), RAD_OK);
+    CHECK_EQ(saved.ckpts, 4ll);
+
+    SnapRig r2;
+    REQUIRE_EQ(r2.build(/*host_slots=*/32, /*ckpt_slots=*/4), RAD_OK);
+    r2.f.pc.set_policy(std::make_unique<KeepTipOnly>());
+    r2.f.pc.set_drafter_floor(100);
+    KvSnapResult loaded{};
+    REQUIRE_EQ(kvsnap_load(path, m, &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &loaded), RAD_OK);
+    CHECK_EQ(loaded.ckpts, 4ll);
+
+    uint64_t restored_sid = 0;
+    {
+        std::vector<PrefixCache::SnapCkpt> cks;
+        r2.f.pc.export_snap(nullptr, &cks);
+        REQUIRE(!cks.empty());
+        restored_sid = cks[0].session;
+    }
+
+    /* Another session's reservation finds the store full -> retention keeps tip (256) and floor (128). */
+    const auto other = tok_run(91000, 128);
+    const std::vector<BlockHash> ho = chain_of(other);
+    r2.f.pc.begin_step();
+    int32_t s = -1;
+    CHECK_OK(r2.f.pc.reserve_checkpoint(2, 64, ho[3], &s));
+    const std::vector<int64_t> left = r2.f.pc.checkpoints(restored_sid);
+    REQUIRE_EQ(left.size(), 2u);
+    CHECK_EQ(left[0], 128ll);
+    CHECK_EQ(left[1], 256ll);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 /* H3 + M8: when the host arena is full and wb_stuck_ makes writeback_waiting() return false,
  * IdleTiers::plan_flush_step() must drain starved() DropHost jobs FIRST, clearing wb_stuck_ so
  * newer higher-value writebacks land on host RAM instead of being lost to evict_lru. */

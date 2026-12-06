@@ -7065,7 +7065,6 @@ int Engine::configure_kv() {
                     RAD_INFO("kv snap: file keeps %s checkpoints; full rewrite above %lld %% of "
                              "live bytes", cfg_.prefix_cache_file_tips ? "chain-tip" : "all",
                              (long long)cfg_.prefix_cache_file_compact_pct);
-                    kvsnap_load_file();
                 }
             }
         }

@@ -3680,7 +3680,8 @@ void Engine::kvsnap_load_file() {
              "written only on clean unload/shutdown)", cfg_.prefix_cache_file.c_str());
     /* v0.4.0: checkpoint slots live behind CheckpointStore. In memory mode its inner HostArena is
      * the pointer kvsnap took in v0.3.3; in disk mode mem_arena() is null, so no checkpoints are
-     * read (design option A). */
+     * read (design option A). Hold the scheduler lock while mutating the cache. */
+    const auto lk = sched_.hold();
     HostArena* ck = ck_store_.enabled() ? ck_store_.mem_arena() : nullptr;
     KvSnapResult res{};
     const int rc = kvsnap_load(cfg_.prefix_cache_file, kvsnap_meta_, &lead.prefix, &lead.tiers,
@@ -3721,8 +3722,10 @@ void Engine::kvsnap_save_file() {
 
     /* (local) Nothing to write: the file on disk is what this engine restored, no request has been
      * admitted since, and the cache has the size and sessions it had then. scheduler.metrics() takes
-     * the scheduler's lock, so a request admitted just before the stop is counted. */
+     * the scheduler's lock, so read it before sched_.hold(). */
     const int64_t admitted = sched_.metrics().admitted;
+    (void)rad_dev_set(lead.device);
+    const auto lk = sched_.hold();
     if (snap_restored_ && lead.prefix.size() == snap_blocks_ &&
         lead.prefix.sessions_tracked() == snap_sessions_ && admitted == 0) {
         RAD_INFO("kv snap: no request since the restore; kept %s as it is", cfg_.prefix_cache_file.c_str());
@@ -3738,7 +3741,6 @@ void Engine::kvsnap_save_file() {
 
     /* Flush any dirty VRAM-only entries into pinned HostArena while GPU streams are still live. */
     if (pump_ && lead.tierx.enabled()) {
-        (void)rad_dev_set(lead.device);
         const uint64_t flush_start = rad_mono_ns();
         for (int pass = 0; pass < 16; ++pass) {
             if (lead.tiers.starved()) {
@@ -4647,7 +4649,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     /* Before the step loop, so no request is admitted against a half-loaded cache. */
     const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
-    if (serving) prefix_file_load();
+    if (serving) {
+        if (!cfg_.prefix_cache_file.empty()) kvsnap_load_file();
+        else prefix_file_load();
+    }
 
     /* The ranks of this process and the step loop (a PPC leader holds one rank). */
     barrier_ = std::make_unique<RankBarrier>((int)ranks_.size() + 1);
@@ -4741,14 +4746,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_INFO("prefix cache: %lld checkpoint restore(s), %lld non-tip",
                  (long long)m.ckpt_restores, (long long)m.ckpt_restores_non_tip);
     }
-    if (ever_served_ && loop_status_.load(std::memory_order_acquire) >= 0)
-        kvsnap_save_file();
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
     /* Only a clean stop: after an error the device or the cache may be in any state. */
     if (serving && ls >= 0 && s >= 0) {
         drain_p2p_snaps();
-        prefix_file_save();
+        if (!cfg_.prefix_cache_file.empty()) {
+            if (ever_served_) kvsnap_save_file();
+        } else {
+            prefix_file_save();
+        }
     }
     return ls < 0 ? ls : s;
 }

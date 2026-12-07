@@ -684,6 +684,8 @@ public:
      * success. */
     int  commit(int64_t off, int64_t bytes);
     int  decommit(int64_t off, int64_t bytes);
+    /* Bytes decommit(off, bytes) would actually unback from the currently committed extents. */
+    int64_t decommit_bytes(int64_t off, int64_t bytes) const;
 
     /* Whether every byte of [off, off+bytes) is backed; check before handing a range to a
      * kernel. */

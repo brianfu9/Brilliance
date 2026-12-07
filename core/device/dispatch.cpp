@@ -530,6 +530,23 @@ int VMem::decommit(int64_t off, int64_t bytes) {
     return RAD_OK;
 }
 
+int64_t VMem::decommit_bytes(int64_t off, int64_t bytes) const {
+    if (!base_ || bytes <= 0) return 0;
+    const int64_t g = granularity();
+    if (g <= 0) return 0;
+    const int64_t lo = align_up(off < 0 ? 0 : off, g);
+    int64_t hi = (off + bytes) / g * g;
+    if (hi > size_) hi = size_;
+    if (lo >= hi) return 0;
+    int64_t total = 0;
+    for (const auto& e : ext_) {
+        const int64_t a = std::max(lo, e.first);
+        const int64_t b = std::min(hi, e.first + e.second);
+        if (b > a) total += b - a;
+    }
+    return total;
+}
+
 int64_t dev_owner_bytes(int owner, int device) {
     std::lock_guard<std::mutex> lk(g_owner_mu);
     auto it = g_owner_bytes.find({ owner, device });

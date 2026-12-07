@@ -507,6 +507,21 @@ public:
      * the carve down to the highest held block plus the buffer. Rank 0 only (a follower tracks no
      * held blocks). Also decays the buffer's shortfall term, so call it once per arbiter tick. */
     int64_t spare_tokens();
+    /* Read-only view of spare_tokens() without decaying short_peak_: safe inside predicate loops. */
+    int64_t spare_tokens_peek() const;
+    /* (local) One decay step of the shortfall peak (1/8). spare_tokens() calls it on a lending
+     * cache; a flex cache has no lending arbiter, so Engine::loan_tick calls it every 100 ms, under
+     * the scheduler's lock. Without it a flex cache keeps its largest shortfall as its buffer for
+     * the life of the process, and every later growth asks the fleet for that much again. */
+    void    decay_short_peak();
+    /* (local) Flex growth counters for /stats and /metrics. Rank 0. */
+    struct FlexGrowStats {
+        int64_t short_peak_blocks  = 0;   /* the largest group's current peak */
+        int64_t granted            = 0;   /* growths the fleet granted */
+        int64_t refused_zero_room  = 0;   /* refused while the fleet reported no room at all */
+        int64_t refused_short_room = 0;   /* refused with some room, less than even the shortfall */
+    };
+    FlexGrowStats flex_grow_stats() const;
 
     /* Lends `tokens` from the top, or takes back what a smaller number no longer covers. Lending
      * past a held block is refused (RAD_E_STATE). Taking back always succeeds here; the caller
@@ -538,6 +553,10 @@ public:
     /* The same under a loan of `tokens`: the first block of the group that loan would take. A
      * group that does not lend answers its whole carve. */
     int64_t live_blocks_at(int32_t group, int64_t tokens) const;
+    /* Reclaim mark for a flex shrink toward `tokens` lent: live_blocks_at minus buf_blocks(),
+     * rounded down to a held_hist_ bucket boundary, so clearing all blocks >= mark makes
+     * spare_tokens_peek() >= tokens. */
+    int64_t flex_mark_blocks(int32_t group, int64_t tokens) const;
     /* Where a group's stragglers start. A loan reaches down only to the highest held block, so a
      * few held blocks high in the pool keep everything between them and the dense part of the
      * cache from the expert slab. Giving up the held blocks at or above a mark m extends what
@@ -571,6 +590,17 @@ public:
     /* The loan the carve started at: every token past the backed floor is lent to nobody. Giving
      * back never raises the loan above it (a loan of zero leaves the cache every carved token). */
     int64_t flex_floor_loan() const { return flex_floor_loan_; }
+    /* Bytes flex_unback_above(loan) would actually unback from the elastic KV pool right now
+     * (step-loop thread only; 0 on a non-elastic pool). */
+    int64_t flex_decommit_bytes(int64_t loan) const;
+    /* Minimal additional loan tokens above `cur_loan` whose flex_unback_above(cur_loan + n)
+     * actually decommits at least `need_bytes`, accounting for VMem::decommit's inward granule
+     * rounding and any backed-ahead extents. Returns 0 when backed-ahead extents at `cur_loan`
+     * already cover `need_bytes`, and falls back to ceil(need_bytes / flex_token_bytes()) when
+     * non-elastic or when even flex_floor_loan_ cannot cover `need_bytes` (so callers clamp to
+     * floor_loan - cur_loan and keep the full demand for logging). */
+    int64_t flex_tokens_for_release(int64_t cur_loan, int64_t need_bytes,
+                                    bool* has_lendable = nullptr) const;
 
     /* ---------------- preemption by recompute (spec §7.1, §17) ---------------- */
     /* Frees the sequence's blocks and state slots and resets it to zero tokens. A recurrent
@@ -866,6 +896,9 @@ private:
     int64_t  flex_backed_ = 0;              /* set_flex: the bytes the carve backs at start */
     int64_t  flex_floor_loan_ = 0;          /* the loan the carve started at */
     int64_t  flex_room_ = 0;                /* set_flex_room */
+    /* (local) flex_grow_stats() and the rate limit of the refusal log line. */
+    int64_t  flex_granted_ = 0, flex_refused_zero_ = 0, flex_refused_short_ = 0;
+    int64_t  flex_refuse_log_ns_ = 0;
     /* Backs (or unbacks) every lendable group's stripes between the live marks of two loans. */
     int      flex_span(int64_t lo_loan, int64_t hi_loan, bool back);
     uint64_t seq_frees_ = 0;

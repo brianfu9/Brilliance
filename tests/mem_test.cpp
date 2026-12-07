@@ -10054,6 +10054,116 @@ TEST(can_grow_caps_window_group_at_window_seq_cap) {
     CHECK(f.kv.can_grow(1, big_tok));
 }
 
+/* H3 + M8: when the host arena is full and wb_stuck_ makes writeback_waiting() return false,
+ * IdleTiers::plan_flush_step() must drain starved() DropHost jobs FIRST, clearing wb_stuck_ so
+ * newer higher-value writebacks land on host RAM instead of being lost to evict_lru. */
+TEST(plan_flush_step_drains_starved_host_drops_past_wb_stuck) {
+    IdleTiers t;
+    IdleTiers::Config tc;
+    tc.entry_bytes = 64;
+    tc.host_cap_bytes = 256;          /* 4 host slots total */
+    tc.block_tokens = 16;
+    CHECK_OK(t.configure(tc));
+
+    std::vector<BlockHash> old_keys, new_keys;
+    for (int i = 0; i < 4; ++i) {
+        BlockHash h{ (uint64_t)(100 + i), 1 };
+        old_keys.push_back(h);
+        t.note_used(h, { i }, /*now_ns=*/1000, /*depth=*/i);
+    }
+    /* Land all 4 older entries on host RAM and drop their VRAM copies so host_lru_ holds them. */
+    std::vector<TierJob> copy, drops;
+    REQUIRE(t.plan_flush_step(16, 16, &copy, &drops));
+    REQUIRE_EQ((int)copy.size(), 4);
+    for (const TierJob& j : copy) t.report(j, true, 1000);
+    for (const BlockHash& h : old_keys) t.drop_commit(h);
+
+    /* Now queue 4 newer entries (used_ns = 5000 > 1000). A plain plan_writeback() refuses all 4
+     * and sets wb_stuck_ = true -> writeback_waiting() becomes false! */
+    for (int i = 0; i < 4; ++i) {
+        BlockHash h{ (uint64_t)(200 + i), 2 };
+        new_keys.push_back(h);
+        t.note_used(h, { 10 + i }, /*now_ns=*/5000, /*depth=*/i);
+    }
+    std::vector<TierJob> refused_probe;
+    t.plan_writeback(16, &refused_probe);
+    CHECK(refused_probe.empty());
+    CHECK(!t.writeback_waiting());    /* wb_stuck_ && arena_.full() hides pending copies */
+    CHECK(t.starved());
+
+    /* plan_flush_step() must drain starved drops first, then land all 4 newer entries. */
+    int landed = 0;
+    for (int round = 0; round < 16; ++round) {
+        if (!t.plan_flush_step(16, 16, &copy, &drops)) break;
+        for (const TierJob& d : drops) t.report(d, true, 5000);
+        for (const TierJob& c : copy) { t.report(c, true, 5000); ++landed; }
+    }
+    CHECK_EQ(landed, 4);
+    for (const BlockHash& h : new_keys) CHECK(t.droppable(h));
+}
+
+/* H2 + M5: PrefixCache::reclaim_above() leaves entries below the target mark untouched in VRAM,
+ * moves host-backed entries above the mark to the host tier without erasing, skips held_ chains,
+ * and only erases uncopied unheld VRAM-only entries above the mark when allow_erase is true. */
+TEST(reclaim_above_targets_mark_preserves_host_and_held_chains) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const TwoSessions s = two_sessions(x, /*b_live=*/false, /*a_snapshots=*/false);
+    /* A has entries on host (already dropped) + some in VRAM; B is freshly inserted in VRAM.
+     * Hold session B's chain: reclaim_above must spare held_ entries even with allow_erase=true. */
+    const int64_t host_before = (int64_t)x.f.pc.restorable_from(s.a, {}).size();
+    REQUIRE(host_before > 0);
+    x.f.pc.hold(77, s.b, {});
+    const int64_t loan_goal = x.f.kv.total_blocks(G_FULL) * 16 / 2;   /* top half of pool */
+    (void)x.f.pc.reclaim_above(loan_goal, /*allow_erase=*/true);
+    /* Host-resident entries of A must remain intact (never wiped like clear()/reset()). */
+    CHECK_EQ((int64_t)x.f.pc.restorable_from(s.a, {}).size(), host_before);
+    /* Held chain B must remain intact in VRAM. */
+    CHECK_EQ(x.f.pc.lookup(s.b, {}).n_attn_tokens, (int32_t)(s.n * 16));
+    /* Release hold on B, land B's host copies, then reclaim_above(allow_erase=false) drops B's
+     * above-mark blocks cleanly to host without any eviction loss. */
+    x.f.pc.release(77);
+    const int64_t ev_before = x.f.pc.stats().evictions;
+    copy_now(x.t);
+    const int64_t dropped = x.f.pc.reclaim_above(loan_goal, /*allow_erase=*/false);
+    CHECK(dropped > 0);
+    CHECK_EQ(x.f.pc.stats().evictions, ev_before);
+    CHECK((int64_t)x.f.pc.restorable_from(s.b, {}).size() >= dropped);
+}
+
+/* M7: spare_tokens_peek() returns the same value as spare_tokens() without decaying short_peak_. */
+TEST(spare_tokens_peek_does_not_decay_short_peak) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const int64_t p1 = x.f.kv.spare_tokens_peek();
+    const int64_t p2 = x.f.kv.spare_tokens_peek();
+    const int64_t p3 = x.f.kv.spare_tokens_peek();
+    CHECK_EQ(p1, p2);
+    CHECK_EQ(p2, p3);
+}
+
+/* H1: PrefixCache::reclaim_above() uses KVManager::flex_mark_blocks() (accounting for buf_blocks
+ * and held_hist bucket rounding) so after host copies land and above-mark entries are dropped,
+ * spare_tokens_peek() reaches the requested loan goal and set_loan(loan_goal) succeeds with 0
+ * evictions. */
+TEST(reclaim_above_reaches_spare_tokens_goal_with_buf_blocks) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const TwoSessions s = two_sessions(x, /*b_live=*/false, /*a_snapshots=*/false);
+    copy_now(x.t);
+    const int64_t ev_before = x.f.pc.stats().evictions;
+    const int64_t total_tok = x.f.kv.total_blocks(G_FULL) * 16;
+    const int64_t loan_goal = total_tok / 2;
+    REQUIRE(x.f.kv.spare_tokens_peek() < loan_goal);
+    const int64_t dropped = x.f.pc.reclaim_above(loan_goal, /*allow_erase=*/false);
+    CHECK(dropped > 0);
+    CHECK_EQ(x.f.pc.stats().evictions, ev_before);
+    CHECK(x.f.kv.spare_tokens_peek() >= loan_goal);
+    CHECK_OK(x.f.kv.set_loan(loan_goal));
+    /* Below-mark host entries and dropped above-mark entries remain restorable. */
+    CHECK(!x.f.pc.restorable_from(s.b, {}).empty());
+}
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND
@@ -10957,4 +11067,233 @@ TEST(prefix_cache_drop_vram_preserves_host_tiered_entries_and_checkpoints) {
         CHECK_EQ(f.pc.size(), 0ll);
         CHECK_EQ(f.ck.used_slots(), 0);
     }
+}
+/* (local) Flex growth buffer (investigation 2026-11-25, qwen27b compaction refused at 215,040 tokens).
+ * A flex cache has no lending arbiter, so nothing called spare_tokens() and the shortfall peak never
+ * decayed: after one large shortfall every growth asked the fleet for that much again and was refused. */
+namespace {
+struct FlexRig {
+    Lender  e;
+    int64_t room_blocks = 0, last_growth = -1, all = 0;
+    int     calls = 0;
+    int setup() {
+        int s = e.build(); if (s < 0) return s;
+        all = e.kv.total_blocks(G_FULL);
+        e.kv.set_flex(1);
+        s = e.kv.set_loan(e.kv.spare_tokens_peek()); if (s < 0) return s;
+        e.kv.set_fleet_reclaim([this](int64_t keep, bool* pending) {
+            ++calls;
+            last_growth = (e.kv.loan_tokens() - keep) / e.bs();
+            if (last_growth > room_blocks) { if (pending) *pending = true; return (int)RAD_E_FULL; }
+            return (int)RAD_OK;
+        });
+        return RAD_OK;
+    }
+    void room(int64_t blocks) { room_blocks = blocks; e.kv.set_flex_room(blocks * e.bs()); }
+    /* One big shortfall the fleet grants in full; then the grown part goes back to the fleet. */
+    int big_then_release() {
+        room(all);
+        const int64_t idle = e.kv.live_blocks(G_FULL);
+        if (e.kv.add_sequence(1) < 0) return RAD_E_INVAL;
+        const int rc = e.kv.ensure(1, (idle + all) / 2 * e.bs());
+        e.kv.free_sequence(1);
+        if (rc < 0) return rc;
+        return e.kv.set_loan(e.kv.spare_tokens_peek());
+    }
+    int past_live(uint64_t id, int64_t blocks, bool* waiting = nullptr) {
+        last_growth = -1; calls = 0;
+        if (e.kv.add_sequence(id) < 0) return RAD_E_INVAL;
+        return e.kv.ensure(id, (e.kv.live_blocks(G_FULL) + blocks) * e.bs(), -1, waiting);
+    }
+};
+}
+
+TEST(flex_growth_asks_for_the_shortfall_when_the_buffered_ask_is_refused) {
+    FlexRig r; REQUIRE_EQ(r.setup(), RAD_OK);
+    REQUIRE_EQ(r.big_then_release(), RAD_OK);
+    CHECK(r.e.kv.flex_grow_stats().short_peak_blocks > r.all / 4);   /* the buffer is large */
+    r.room(r.all / 8);                                                 /* less than the buffer */
+    CHECK_OK(r.past_live(2, 4));                                       /* was RAD_E_FULL */
+    CHECK_EQ(r.calls, 2);                                              /* buffered, then the need */
+    CHECK(r.last_growth <= 4);
+    CHECK(r.e.kv.flex_grow_stats().granted >= 2);
+}
+
+TEST(flex_growth_refused_even_for_the_shortfall_waits_and_does_not_raise_the_peak) {
+    FlexRig r; REQUIRE_EQ(r.setup(), RAD_OK);
+    REQUIRE_EQ(r.big_then_release(), RAD_OK);
+    for (int i = 0; i < 200; ++i) r.e.kv.decay_short_peak();
+    const int64_t peak = r.e.kv.flex_grow_stats().short_peak_blocks;
+    /* The ticked room says it fits; the fleet's grant then says no (a load started in between). */
+    r.room(r.all / 8);
+    r.room_blocks = 16;
+    bool waiting = false;
+    CHECK_EQ(r.past_live(2, 1024, &waiting), RAD_E_FULL);
+    CHECK(waiting);
+    CHECK_EQ(r.e.kv.flex_grow_stats().short_peak_blocks, peak);        /* refusal not recorded */
+    CHECK_EQ(r.e.kv.flex_grow_stats().refused_short_room, 1);
+    r.room(0);
+    r.e.kv.free_sequence(2);
+    CHECK_EQ(r.past_live(3, 1024, &waiting), RAD_E_FULL);              /* no room: early refusal */
+}
+
+TEST(flex_short_peak_decays_without_a_lending_arbiter) {
+    FlexRig r; REQUIRE_EQ(r.setup(), RAD_OK);
+    REQUIRE_EQ(r.big_then_release(), RAD_OK);
+    const int64_t peak = r.e.kv.flex_grow_stats().short_peak_blocks;
+    CHECK(peak > 0);
+    for (int i = 0; i < 64; ++i) r.e.kv.decay_short_peak();
+    CHECK(r.e.kv.flex_grow_stats().short_peak_blocks < peak / 1000 + 8);
+    /* With the buffer gone, a small growth asks for about one chunk, in one call. */
+    CHECK_OK(r.e.kv.set_loan(r.e.kv.spare_tokens_peek()));
+    r.room(r.all / 8);
+    CHECK_OK(r.past_live(2, 4));
+    CHECK_EQ(r.calls, 1);
+    CHECK(r.last_growth <= 4 + 256);
+}
+
+/* (local) Flex release sizing against VMem::decommit's inward granule rounding:
+ * across 16 attention layers with 2 MiB granules, naive ceil(need / flex_token_bytes) can unback
+ * up to 32 MiB less than asked, which made Fleet::make_room unload qwen27b on a few-MiB shortfall. */
+TEST(flex_tokens_for_release_beats_inward_granule_rounding) {
+    REQUIRE(VMem::supported());
+    const int64_t g = VMem::granularity();
+    REQUIRE(g > 0);
+    constexpr int64_t M = (int64_t)1 << 20;
+
+    Pools pools;
+    KVManager kv;
+    Config cfg = small_config();
+    cfg.vram_kv_mib = 256;
+    cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(configure_pools(pools, cfg), RAD_OK);
+    REQUIRE(pools.kv().elastic());
+
+    /* 16 full-attention layers, block_size=16, 24 KiB/layer/block (non-power-of-2 so layer
+     * offsets and strides do not land on 2 MiB granule boundaries). */
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo gd;
+        gd.name = "kv_attn";
+        gd.decl.kind = RAD_KV_FULL;
+        gd.decl.dtype = RAD_BF16;
+        gd.decl.n_head_kv = 3;
+        gd.decl.head_dim = 128;
+        gd.block_size = 16;
+        for (int32_t l = 0; l < 16; ++l) gd.layers.push_back(l);
+        groups.push_back(gd);
+    }
+
+    kv.set_flex(64 * M);
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    const int64_t floor_loan = kv.flex_floor_loan();
+    REQUIRE(floor_loan > 0);
+
+    /* Grow all the way to loan = 0 (full carve backed). */
+    REQUIRE_EQ(kv.flex_back(floor_loan, 0), RAD_OK);
+    REQUIRE_EQ(kv.set_loan(0), RAD_OK);
+
+    /* Sweep a range of requests covering granule-boundary phases; every single one must decommit
+     * at least `need` bytes and be minimal down to one block. */
+    const int64_t bs = 16;
+    const int64_t tb = kv.flex_token_bytes();
+    bool saw_naive_undershoot = false;
+    for (int64_t need_mib : { 33, 47, 65, 95, 113 }) {
+        const int64_t need = need_mib * M;
+        const int64_t naive = (need + tb - 1) / tb;
+        if (kv.flex_decommit_bytes(naive) < need) saw_naive_undershoot = true;
+
+        bool has = false;
+        const int64_t want = kv.flex_tokens_for_release(0, need, &has);
+        CHECK(has);
+        CHECK(want > 0);
+        CHECK(want <= floor_loan);
+        CHECK(kv.flex_decommit_bytes(want) >= need);
+        if (want >= bs) CHECK(kv.flex_decommit_bytes(want - bs) < need);
+    }
+    CHECK(saw_naive_undershoot);
+
+    /* Verify actual set_loan + flex_unback_above drops committed() by the exact predicted amount,
+     * both from cur=0 and again from a partially grown cur > 0. */
+    for (int64_t need : { 65 * M, 47 * M }) {
+        const int64_t cur = kv.loan_tokens();
+        const int64_t want = kv.flex_tokens_for_release(cur, need);
+        const int64_t predicted = kv.flex_decommit_bytes(cur + want);
+        CHECK(predicted >= need);
+        const int64_t before = pools.kv().committed();
+        REQUIRE_EQ(kv.set_loan(cur + want), RAD_OK);
+        REQUIRE_EQ(kv.flex_unback_above(cur + want), RAD_OK);
+        const int64_t actual = before - pools.kv().committed();
+        CHECK_EQ(actual, predicted);
+        CHECK(actual >= need);
+    }
+}
+
+TEST(flex_tokens_for_release_reclaims_backed_ahead_and_clamps_to_floor) {
+    REQUIRE(VMem::supported());
+    constexpr int64_t M = (int64_t)1 << 20;
+
+    Pools pools;
+    KVManager kv;
+    Config cfg = small_config();
+    cfg.vram_kv_mib = 256;
+    cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(configure_pools(pools, cfg), RAD_OK);
+    REQUIRE(pools.kv().elastic());
+
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo g0;
+        g0.name = "kv_a";
+        g0.decl.kind = RAD_KV_FULL;
+        g0.decl.dtype = RAD_BF16;
+        g0.decl.n_head_kv = 4;
+        g0.decl.head_dim = 128;
+        g0.block_size = 16;
+        for (int32_t l = 0; l < 8; ++l) g0.layers.push_back(l);
+        groups.push_back(g0);
+    }
+    {
+        KVGroupInfo g1;
+        g1.name = "kv_b";
+        g1.decl.kind = RAD_KV_FULL;
+        g1.decl.dtype = RAD_BF16;
+        g1.decl.n_head_kv = 4;
+        g1.decl.head_dim = 128;
+        g1.block_size = 32;
+        for (int32_t l = 8; l < 12; ++l) g1.layers.push_back(l);
+        groups.push_back(g1);
+    }
+
+    kv.set_flex(64 * M);
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    const int64_t floor_loan = kv.flex_floor_loan();
+    REQUIRE(floor_loan > 0);
+
+    /* Back ahead of the live loan (simulating set_fleet_reclaim's 256 MiB ahead commit) without
+     * lowering loan_: flex_tokens_for_release must return 0 when backed-ahead extents suffice,
+     * and flex_unback_above(cur) must actually free them. */
+    const int64_t cur = floor_loan / 2;
+    REQUIRE_EQ(kv.flex_back(floor_loan, 0), RAD_OK);
+    REQUIRE_EQ(kv.set_loan(cur), RAD_OK);
+    const int64_t ahead_bytes = kv.flex_decommit_bytes(cur);
+    REQUIRE(ahead_bytes >= 32 * M);
+    CHECK_EQ(kv.flex_tokens_for_release(cur, 16 * M), 0);
+    const int64_t before = pools.kv().committed();
+    REQUIRE_EQ(kv.flex_unback_above(cur), RAD_OK);
+    CHECK_EQ(before - pools.kv().committed(), ahead_bytes);
+
+    /* Asking for more than what exists above floor_loan returns at least floor_loan - cur so the
+     * caller gives everything down to floor_loan and logs the full demand. */
+    const int64_t huge = 1024 * M;
+    const int64_t want_huge = kv.flex_tokens_for_release(cur, huge);
+    CHECK(want_huge >= floor_loan - cur);
+    const int64_t predicted_floor = kv.flex_decommit_bytes(floor_loan);
+    CHECK(predicted_floor > 0);
+    const int64_t before_floor = pools.kv().committed();
+    REQUIRE_EQ(kv.set_loan(floor_loan), RAD_OK);
+    REQUIRE_EQ(kv.flex_unback_above(floor_loan), RAD_OK);
+    CHECK_EQ(before_floor - pools.kv().committed(), predicted_floor);
 }

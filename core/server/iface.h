@@ -169,6 +169,13 @@ struct RequestStat {
     double      held_s = -1;
     std::string wait;
     int64_t     admit_tokens = 0;
+    /* (local) Scheduler::ReqStat's preemption cost: times preempted, tokens computed when last
+     * preempted, of those taken back from the cache on re-admission (-1 until then), and tokens
+     * all re-admissions computed again. */
+    int32_t     preempts = 0;
+    int64_t     preempt_tokens = 0;
+    int64_t     resume_cached = -1;
+    int64_t     recomputed = 0;
 };
 
 class IScheduler {

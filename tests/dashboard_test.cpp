@@ -46,6 +46,20 @@ struct StatsScheduler : FakeScheduler {
         r.prefill_s = 0.20;
         r.decode_tps = 61.0;
         r.lora = "style";   /* Brilliance (upstream defect): the page reads requests.lora */
+        /* (local) The queue view's members, which /stats emits only while they apply (a tag
+         * given, a place in the queue, a hold, an admission need): set here so the page-reads
+         * check sees each one. */
+        r.tag = "t-41";
+        r.priority = 1;
+        r.queue_pos = 0;
+        r.wait = "kv_hold";
+        r.held_s = 1.5;
+        r.admit_tokens = 2048;
+        /* (local) A preemption's cost, emitted only for a request that was preempted. */
+        r.preempts = 1;
+        r.preempt_tokens = 900;
+        r.resume_cached = 896;
+        r.recomputed = 4;
         out->assign(1, r);
         return 1;
     }
@@ -202,6 +216,7 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s.value("queue_cap", (int64_t)0), (int64_t)32);
     CHECK_EQ(s.value("in_flight", (int64_t)-1), (int64_t)0);
     CHECK_EQ(s.value("running", (int64_t)0), (int64_t)1);
+    CHECK_EQ(s.value("kv_tokens_total", (int64_t)0), (int64_t)4000);
     CHECK_EQ(s.value("kv_tokens_cached", (int64_t)0), (int64_t)300);
     CHECK_EQ(s.value("kv_tokens_max", (int64_t)0), (int64_t)6000);
     CHECK_EQ(s.value("kv_tokens_total", (int64_t)0), (int64_t)4000);
@@ -525,6 +540,14 @@ TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     CHECK_EQ(p.kv_tokens_total, (int64_t)(200 * 16));
     CHECK_EQ(p.kv_tokens_used, (int64_t)(190 * 16));
     CHECK_EQ(p.kv_tokens_max, (int64_t)(100 * 16));
+
+    /* Elastic KV: blocks_carve carries the virtual carve while blocks_total reports real
+     * elastic capacity, so kv_tokens_max tracks the carve without distorting kv_tokens_total. */
+    m.kv[0].blocks_carve = 500;
+    m.kv[1].blocks_carve = 400;
+    const server::SchedMetrics e = bridge_metrics(m);
+    CHECK_EQ(e.kv_tokens_total, (int64_t)(200 * 16));
+    CHECK_EQ(e.kv_tokens_max, (int64_t)(400 * 16));
 }
 
 /* SchedulerBridge copies S-07's seven reasons one for one: each keeps its own counter, so a

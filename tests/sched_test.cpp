@@ -2500,6 +2500,55 @@ TEST(preemption_takes_the_lowest_priority_victim_and_requeues_it_to_the_front) {
     CHECK_EQ(f.pc.published[0].chain_blocks, 10);   /* 160 tokens in 16-token blocks */
 }
 
+/* (local) A preempted request remembers what it had computed, and its re-admission says how much
+ * of that the prefix cache gave back and how much it computes again: the live request table and
+ * the totals agree, and a request never preempted reports none. */
+TEST(a_resumed_request_reports_what_the_cache_gave_back_after_its_preemption) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    CHECK_OK(f.start());
+
+    uint64_t a = f.submit(160, 64, /*priority=*/0);
+    uint64_t b = f.submit(160, 64, /*priority=*/5);
+    CHECK(a && b);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);                  /* the pool is full: A is preempted */
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+
+    auto stat = [&](uint64_t id) {
+        std::vector<Scheduler::ReqStat> st(8);
+        const int n = f.sch.requests(st.data(), (int)st.size());
+        for (int i = 0; i < n; ++i) if (st[(size_t)i].id == id) return st[(size_t)i];
+        return Scheduler::ReqStat{};
+    };
+    Scheduler::ReqStat sa = stat(a);
+    CHECK_EQ(sa.preempts, 1);
+    CHECK(sa.preempt_tokens >= 160);                 /* the whole prompt was in the KV */
+    CHECK_EQ(sa.resume_cached, (int64_t)-1);         /* not admitted again yet */
+    CHECK_EQ(sa.recomputed, (int64_t)0);
+    CHECK_EQ(stat(b).preempts, 0);
+
+    /* B leaves; A comes back. */
+    f.commit_plain();
+    f.sch.cancel(b);
+    for (int i = 0; i < 8 && f.sch.find(a)->state != ReqState::Running; ++i) {
+        if (f.sch.step()) f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+
+    sa = stat(a);
+    CHECK_EQ(sa.preempts, 1);
+    CHECK(sa.resume_cached >= 0);
+    CHECK(sa.resume_cached <= sa.preempt_tokens);
+    CHECK_EQ(sa.resume_cached + sa.recomputed, sa.preempt_tokens);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.preempt_resumes, 1);
+    CHECK_EQ(m.preempt_resume_tokens, sa.preempt_tokens);
+    CHECK_EQ(m.preempt_resume_cached, sa.resume_cached);
+    CHECK_EQ(m.preempt_recomputed, sa.recomputed);
+}
+
 /* A request preempted mid-decode tells its sink, which times it out of the batch until it is
  * re-admitted, so timings can split the decode window into the time it ran and the time it
  * waited. A request never preempted reports none. */
@@ -3315,6 +3364,42 @@ TEST(a_ctx_failure_after_an_admission_compacts_the_claimant_walk) {
     CHECK_EQ(f.sch.metrics().admitted, 3);
     CHECK_EQ(f.sch.metrics().claimant_admitted, 1);
     CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* evict_prefix_until uses pc_->evict() (flush + trim, preserving host tier) and never calls
+ * pc_->reset(), which would wipe host-resident entries. */
+TEST(evict_prefix_until_uses_evict_and_never_calls_reset) {
+    Fixture f;
+    f.build(/*blocks=*/64, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.evict_grant = 100;
+    const int64_t done = f.sch.evict_prefix_until([] { return false; });
+    CHECK_EQ(done, 100);
+    CHECK(f.pc.evict_calls >= 2);
+    CHECK_EQ(f.pc.reset_calls, 0);
+}
+
+/* H2: preempt_highest_above picks the running request holding the highest block >= target mark
+ * (not just running_.back()) and returns false when no running request holds a block above mark. */
+TEST(preempt_highest_above_picks_top_block_victim_and_stops_when_none_above) {
+    Fixture f;
+    f.build(/*blocks=*/32, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/512);
+    CHECK_OK(f.start());
+
+    const uint64_t r1 = f.submit(64, 16, /*priority=*/5);    /* lower priority/higher arrival? pri=5 is front */
+    const uint64_t r2 = f.submit(64, 16, /*priority=*/0);    /* pri=0 is running_.back() */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    /* Give r1 (front of running_) a high block id near the top of the 32-block pool while r2
+     * (back of running_) holds only low blocks. Target loan = 80 tokens (5 blocks -> mark 27). */
+    const int32_t g = 0;
+    f.kv.seqs[r1].blocks[g].push_back(30);                   /* block 30 >= mark 27 */
+    CHECK(f.sch.preempt_highest_above(/*target_loan=*/80));
+    CHECK_EQ((int)f.sch.find(r1)->state, (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(r2)->state, (int)ReqState::Running);
+    /* r2 holds only blocks < 27: preempt_highest_above stops without touching r2. */
+    CHECK(!f.sch.preempt_highest_above(/*target_loan=*/80));
+    CHECK_EQ((int)f.sch.find(r2)->state, (int)ReqState::Running);
 }
 
 /* The gate when the running set drains: B and C were both held behind A, and each fits the empty
@@ -14176,5 +14261,97 @@ TEST(kv_fit_gate_uses_elastic_capacity_with_flex_room) {
         REQUIRE(f.sch.step() != nullptr);
         CHECK_EQ((int)f.sch.metrics().admit_kv_held, 1);
         CHECK_EQ((int)f.sch.metrics().running, 1);
+    }
+}
+
+/* ================================================================== (local) --flex-wait-ms */
+/* A running request whose growth waits on the fleet is held in place: the other runner keeps
+ * running, nobody is preempted, admission stays shut, and when the growth comes through it runs. */
+TEST(a_growth_waiting_on_the_fleet_holds_the_request_instead_of_preempting) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(16, 64, 0, /*ignore_eos=*/true);
+    const uint64_t b = f.submit(16, 64, 0, /*ignore_eos=*/true);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    REQUIRE((int)f.sch.find(a)->state == (int)ReqState::Running);
+    REQUIRE((int)f.sch.find(b)->state == (int)ReqState::Running);
+
+    f.kv.ensure_fail_id = a;
+    f.kv.ensure_error = RAD_E_FULL;
+    f.kv.waiting_for_fleet = true;
+    const uint64_t c = f.submit(16, 8);
+    for (int i = 0; i < 5; ++i) {
+        const RadBatch* bt = f.sch.step();
+        REQUIRE(bt != nullptr);                       /* B still runs */
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);   /* admission shut */
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    CHECK_EQ(f.sch.metrics().failed, 0);
+    CHECK_EQ(f.sch.metrics().flex_waits, 1);
+    CHECK_EQ(f.sch.metrics().flex_waiting, 1);
+
+    f.kv.ensure_error = RAD_OK;
+    f.kv.waiting_for_fleet = false;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().failed, 0);
+    CHECK_EQ(f.sch.metrics().flex_waiting, 0);
+    CHECK_EQ(f.sch.metrics().flex_wait_timeouts, 0);
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    for (int i = 0; i < 400 && f.sch.find(c)->state != ReqState::Finished; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Finished);
+}
+
+/* Past --flex-wait-ms the shortfall is preemption's to fix, as before. */
+TEST(a_fleet_wait_that_runs_out_falls_back_on_preemption) {
+    Fixture f;
+    f.build();
+    f.cfg.flex_wait_ms = 20;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(16, 64, 0, true);
+    const uint64_t b = f.submit(16, 64, 0, true);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    f.kv.ensure_fail_id = a;
+    f.kv.ensure_error = RAD_E_FULL;
+    f.kv.waiting_for_fleet = true;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    CHECK_EQ(f.sch.metrics().failed, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    (void)f.sch.step();
+    CHECK_EQ(f.sch.metrics().flex_wait_timeouts, 1);
+    CHECK(f.sch.metrics().preemptions >= 1);
+    CHECK((int)f.sch.find(b)->state != (int)ReqState::Running);
+}
+
+/* A shortage the fleet cannot cover (the whole carve is in use) preempts at once, and
+ * --flex-wait-ms 0 turns the wait off. */
+TEST(a_shortage_the_fleet_cannot_cover_preempts_at_once) {
+    for (int off = 0; off < 2; ++off) {
+        Fixture f;
+        f.build();
+        if (off) f.cfg.flex_wait_ms = 0;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(16, 64, 0, true);
+        const uint64_t b = f.submit(16, 64, 0, true);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        f.kv.ensure_fail_id = a;
+        f.kv.ensure_error = RAD_E_FULL;
+        f.kv.waiting_for_fleet = off != 0;
+        (void)f.sch.step();
+        CHECK_EQ(f.sch.metrics().flex_waits, 0);
+        CHECK(f.sch.metrics().preemptions >= 1);
+        CHECK((int)f.sch.find(b)->state != (int)ReqState::Running);
     }
 }

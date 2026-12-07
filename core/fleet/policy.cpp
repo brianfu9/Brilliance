@@ -181,4 +181,36 @@ int64_t flex_claim(int64_t need, int64_t want, int64_t kv_fixed, int64_t kv_ceil
     return std::max(need, std::min(claim, want));
 }
 
+FlexWait::FlexWait(std::vector<FlexWaitCard> cards, int64_t got, int64_t start_ms)
+    : cards_(std::move(cards)), best_gain_(cards_.size(), 0), got_(got),
+      start_ms_(start_ms), last_progress_ms_(start_ms) {}
+
+bool FlexWait::done(int64_t now_ms, const std::vector<FlexWaitSample>& samples) {
+    if (got_ <= 0 || cards_.empty() || samples.size() != cards_.size()) return true;
+    const int64_t ninety = got_ * 9 / 10;
+    bool all_met = true;
+    bool all_ninety = true;
+    bool progressed = false;
+    for (size_t i = 0; i < cards_.size(); ++i) {
+        const int64_t gain = samples[i].free - cards_[i].before;
+        if (gain >= best_gain_[i] + kProgressMinBytes) {
+            best_gain_[i] = gain;
+            progressed = true;
+        }
+        const bool card_met = samples[i].room >= cards_[i].need || gain >= got_;
+        const bool card_90  = samples[i].room >= cards_[i].need || gain >= ninety;
+        if (!card_met) all_met = false;
+        if (!card_90)  all_ninety = false;
+    }
+    if (progressed) last_progress_ms_ = now_ms;
+    if (all_met) return true;
+    const int64_t elapsed = now_ms - start_ms_;
+    const int64_t quiet   = now_ms - last_progress_ms_;
+    if (all_ninety && quiet >= kPost90QuietMs) return true;
+    if (quiet >= kStallMs) return true;
+    if (elapsed >= kHardCapMs) return true;
+    if (elapsed >= kSoftCapMs && quiet >= kRisingGraceMs) return true;
+    return false;
+}
+
 }  // namespace rad::fleet

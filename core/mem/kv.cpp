@@ -7,6 +7,7 @@
 #include "device/device.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cassert>
 #include <cstring>
@@ -896,6 +897,17 @@ int64_t KVManager::live_blocks_at(int32_t g, int64_t tokens) const {
     if (g < 0 || g >= (int32_t)plans_.size()) return 0;
     return plans_[(size_t)g].n_blocks - lent_blocks((size_t)g, tokens);
 }
+int64_t KVManager::flex_mark_blocks(int32_t g, int64_t tokens) const {
+    if (g < 0 || g >= (int32_t)plans_.size()) return 0;
+    const KVGroupPlan& p = plans_[(size_t)g];
+    if (!lendable(p.index) || tokens <= 0) return p.n_blocks;
+    const int64_t need_lent = (tokens + p.block_size - 1) / p.block_size;
+    int64_t mark = p.n_blocks - need_lent - buf_blocks((size_t)g);
+    if (mark <= 0) return 0;
+    const int64_t per = bucket_blocks_[(size_t)g];
+    if (per > 1) mark = (mark / per) * per;
+    return mark;
+}
 int64_t KVManager::straggler_mark(int32_t g) const {
     if (g < 0 || g >= (int32_t)plans_.size()) return 0;
     const int64_t top = held_top((size_t)g), per = bucket_blocks_[(size_t)g];
@@ -970,20 +982,48 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
     const int64_t short_by = blocks - free_usable_[(size_t)g];
     if (short_by <= 0) return RAD_OK;
 
-    /* Record the shortfall, not the recall (see short_peak_ in kv.h). */
-    if ((size_t)g < short_peak_.size() && short_by > short_peak_[(size_t)g])
-        short_peak_[(size_t)g] = short_by;
-
     if (!lendable(g) || loan_ <= 0 || live_[(size_t)g] >= p.n_blocks) return RAD_E_FULL;
-    int64_t live = live_[(size_t)g] + short_by + buf_blocks((size_t)g);
-    if (live > p.n_blocks) live = p.n_blocks;
-    /* The loan, in tokens, that leaves this group `live` blocks. It only shrinks: a shortfall in
-     * one group never lends more of another. */
-    int64_t keep = (p.n_blocks - live) * p.block_size;
-    if (keep > loan_) keep = loan_;
+    /* The loan, in tokens, that leaves this group the shortfall plus `extra` more live blocks. It
+     * only shrinks: a shortfall in one group never lends more of another. */
+    const auto keep_for = [&](int64_t extra) {
+        int64_t live = live_[(size_t)g] + short_by + extra;
+        if (live > p.n_blocks) live = p.n_blocks;
+        int64_t k = (p.n_blocks - live) * p.block_size;
+        return k > loan_ ? loan_ : k;
+    };
+    int64_t keep = keep_for(buf_blocks((size_t)g));
     if (reclaim_) {
-        const int rc = reclaim_(keep, waiting_for_fleet);
-        if (rc == RAD_E_FULL) return rc;   /* a flex cache the fleet could not grow: the request waits */
+        int rc = reclaim_(keep, waiting_for_fleet);
+        /* (local) A flex cache the fleet will not grow by the shortfall plus the buffer asks again
+         * for the shortfall alone: the buffer only saves a recall per block, and a request refused
+         * for it would wait (or be failed) for room it does not need. */
+        int64_t asked = keep;
+        if (rc == RAD_E_FULL && flex()) {
+            const int64_t keep_min = keep_for(0);
+            if (keep_min > keep) {
+                if (waiting_for_fleet) *waiting_for_fleet = false;
+                keep = keep_min;
+                rc = reclaim_(keep, waiting_for_fleet);
+            }
+        }
+        if (rc == RAD_E_FULL) {   /* a flex cache the fleet could not grow: the request waits */
+            if (flex()) {
+                (flex_room_ <= 0 ? flex_refused_zero_ : flex_refused_short_) += 1;
+                const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (now - flex_refuse_log_ns_ >= 10000000000ll) {
+                    flex_refuse_log_ns_ = now;
+                    RAD_INFO("KV group '%s': the fleet refused to grow the cache: short %lld blocks, "
+                             "buffer %lld blocks, asked %lld then %lld tokens of %lld lent, fleet room "
+                             "%lld tokens (refused %lld with no room, %lld with too little so far)",
+                             p.name.c_str(), (long long)short_by, (long long)buf_blocks((size_t)g),
+                             (long long)(loan_ - asked), (long long)(loan_ - keep), (long long)loan_,
+                             (long long)flex_room_, (long long)flex_refused_zero_,
+                             (long long)flex_refused_short_);
+                }
+            }
+            return rc;
+        }
         if (rc < 0) {
             RAD_ERR("KV group '%s': a request needs %lld more blocks and the expert slab could not "
                     "give back the loan past %lld tokens: %s", p.name.c_str(),
@@ -992,15 +1032,40 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
         }
     }
     RAD_TRY(set_loan(keep));
+    if (flex()) ++flex_granted_;
+    /* Record the shortfall, not the recall (see short_peak_ in kv.h); and only a met one (local):
+     * a refused request retries every step, and recording its shortfall each time would keep the
+     * peak from decaying while it waits. */
+    if ((size_t)g < short_peak_.size() && short_by > short_peak_[(size_t)g])
+        short_peak_[(size_t)g] = short_by;
     return free_usable_[(size_t)g] >= blocks ? RAD_OK : RAD_E_FULL;
 }
 
-int64_t KVManager::spare_tokens() {
-    int64_t spare = -1;
+void KVManager::decay_short_peak() {
     for (size_t i = 0; i < plans_.size(); ++i) {
         /* Decay the shortfall peak by 1/8 a tick (a half-life of about half a second), so one
          * large admission does not pin its size of buffer for the life of the process. */
         if (i < short_peak_.size()) short_peak_[i] -= short_peak_[i] / 8;
+    }
+}
+
+KVManager::FlexGrowStats KVManager::flex_grow_stats() const {
+    FlexGrowStats s;
+    for (int64_t v : short_peak_) s.short_peak_blocks = std::max(s.short_peak_blocks, v);
+    s.granted = flex_granted_;
+    s.refused_zero_room = flex_refused_zero_;
+    s.refused_short_room = flex_refused_short_;
+    return s;
+}
+
+int64_t KVManager::spare_tokens() {
+    decay_short_peak();
+    return spare_tokens_peek();
+}
+
+int64_t KVManager::spare_tokens_peek() const {
+    int64_t spare = -1;
+    for (size_t i = 0; i < plans_.size(); ++i) {
         if (!lendable(plans_[i].index)) continue;
         const KVGroupPlan& p = plans_[i];
         int64_t keep = held_top(i) + buf_blocks(i);
@@ -1069,6 +1134,48 @@ int KVManager::flex_back(int64_t from_loan, int64_t to_loan) {
 int KVManager::flex_unback_above(int64_t loan) {
     /* From the live mark of `loan` up to the carve's top, the mark of no loan. */
     return flex_span(0, loan, false);
+}
+
+int64_t KVManager::flex_decommit_bytes(int64_t loan) const {
+    if (!pool_ || !pool_->elastic()) return 0;
+    int64_t total = 0;
+    for (size_t i = 0; i < plans_.size(); ++i) {
+        const KVGroupPlan& p = plans_[i];
+        if (!lendable(p.index) || p.zero || !p.base) continue;
+        const int64_t lo = p.n_blocks - lent_blocks(i, loan);
+        const int64_t hi = p.n_blocks;
+        if (hi <= lo) continue;
+        const int64_t lb = p.layer_bytes_per_block(), stride = p.layer_stride();
+        const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
+        for (int64_t l = 0; l < layers; ++l) {
+            const int64_t off = p.pool_offset + l * stride + lo * lb;
+            total += pool_->decommit_bytes(off, (hi - lo) * lb);
+        }
+    }
+    return total;
+}
+
+int64_t KVManager::flex_tokens_for_release(int64_t cur_loan, int64_t need_bytes,
+                                           bool* has_lendable) const {
+    bool any = false;
+    for (const auto& p : plans_)
+        if (lendable(p.index) && !p.zero && p.base) { any = true; break; }
+    if (has_lendable) *has_lendable = any;
+    if (need_bytes <= 0) return 0;
+    const int64_t tb = std::max<int64_t>(flex_token_bytes(), 1);
+    const int64_t naive = (need_bytes + tb - 1) / tb;
+    if (!any || !pool_ || !pool_->elastic() || VMem::granularity() <= 0) return naive;
+    if (flex_decommit_bytes(cur_loan) >= need_bytes) return 0;
+    if (cur_loan >= flex_floor_loan_) return naive;
+    if (flex_decommit_bytes(flex_floor_loan_) < need_bytes)
+        return std::max<int64_t>(flex_floor_loan_ - cur_loan, naive);
+    int64_t lo = cur_loan, hi = flex_floor_loan_;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (flex_decommit_bytes(mid) >= need_bytes) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo - cur_loan;
 }
 
 int64_t KVManager::flex_token_bytes() const {

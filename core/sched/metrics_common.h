@@ -29,6 +29,19 @@ struct SchedMetricsCommon {
     int64_t claimants_total = 0;
     int64_t claimant_admitted = 0;
     int64_t claimant_gate_blocked = 0;
+    /* --flex-wait-ms (local): running requests held in place because their KV growth waited on
+     * the fleet (one count per wait), waits that ran out and fell back on preemption, the
+     * milliseconds held in waits that ended with the growth, and requests held now (a gauge). */
+    int64_t flex_waits = 0;
+    int64_t flex_wait_timeouts = 0;
+    int64_t flex_wait_ms = 0;
+    int64_t flex_waiting = 0;
+    /* (local) Re-admissions after a preemption, the tokens those requests had computed when
+     * preempted, how many of them the prefix cache gave back, and how many were computed again. */
+    int64_t preempt_resumes = 0;
+    int64_t preempt_resume_tokens = 0;
+    int64_t preempt_resume_cached = 0;
+    int64_t preempt_recomputed = 0;
     /* --sched-policy throughput, as of the last step: waiting requests aged (past
      * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
      * request has waited (its arrival or its last preemption), in ms. */
@@ -99,6 +112,15 @@ struct SchedMetricsCommon {
     int64_t kv_resident_blocks = 0;
     int64_t kv_stream_misses = 0;
     int64_t kv_stream_bytes_in = 0;
+    /* (local) Flex growth: the shortfall peak (the growth buffer), the tokens still lent to the
+     * fleet (the unbacked part of the carve), and the fleet's grants and refusals so far. Shared
+     * base so both rad and server SchedMetrics inherit it and bridge_metrics copies it via the
+     * SchedMetricsCommon static_cast (v0.4.0 relocated the neighbouring kv_stream fields here). */
+    int64_t kv_short_peak_blocks = 0;
+    int64_t kv_loan_tokens = 0;
+    int64_t flex_grow_granted = 0;
+    int64_t flex_grow_refused_zero_room = 0;
+    int64_t flex_grow_refused_short_room = 0;
 
     /* Prefix caching (§7.3). */
     int64_t attn_cached_tokens = 0;

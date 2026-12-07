@@ -50,6 +50,17 @@ struct SchedReq {
     int64_t  admitted_us = 0;    /* 0 until the first admission: where the queue ends, so a
                                   * prefill rate can divide by the prefill alone. ttft covers
                                   * the wait for admission (GUIDE); this excludes it. */
+    /* (local) --flex-wait-ms: when this running request's KV growth began waiting on the fleet;
+     * 0 when it is not waiting. */
+    int64_t  flex_wait_us = 0;
+    /* (local) What preemption cost this request, for the live request table: how many times it
+     * was preempted, the tokens it had computed when last preempted, how many of those the
+     * re-admission took back from the prefix cache (-1 until it is admitted again), and the
+     * tokens all its re-admissions had to compute again. */
+    int32_t  preempts = 0;
+    int64_t  preempt_tokens = 0;
+    int64_t  resume_cached = -1;
+    int64_t  recomputed = 0;
     int64_t  preempted_us = 0;   /* when this state became Preempted; 0 otherwise. Bounds the
                                   * whole-recompute admission wait (--preempt-wait-ms). */
     /* The verify steps that carried drafts for this request, the drafts they carried and the drafts they accepted,
@@ -432,6 +443,11 @@ public:
         /* The full-attention tokens --admit-kv-reserve counts for it: held or needed context plus
          * its output reserve, in whole blocks. 0 with the gate off. */
         int64_t  admit_tokens = 0;
+        /* (local) SchedReq::preempts, preempt_tokens, resume_cached, recomputed. */
+        int32_t  preempts = 0;
+        int64_t  preempt_tokens = 0;
+        int64_t  resume_cached = -1;
+        int64_t  recomputed = 0;
     };
     /* Why a waiting request was not admitted by the last walk. */
     enum WaitWhy : uint8_t {
@@ -493,6 +509,10 @@ public:
      * lower-priority model's cache while it is busy (docs/MULTIMODEL.md §6.4). Between steps
      * only, with nothing in flight. Returns how many went back. */
     int      preempt_until(const std::function<bool()>& enough);
+    /* Preempt the single running request holding the highest full-attention block at or above the
+     * live mark of `target_loan` (tie-break: newest arrival). Returns false if no running request
+     * holds a block above that mark. Between steps only, with nothing in flight. */
+    bool     preempt_highest_above(int64_t target_loan);
     /* The end-of-generation ids the card's acceptance reads, for ends_every_request. Set once at
      * start; without them only max_tokens ends are predicted. */
     void     set_eog(std::vector<int32_t> ids);

@@ -799,6 +799,10 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.spec_steps = 0;
     s.spec_tokens = 0;
     s.spec_accepted = 0;
+    s.preempts = 0;
+    s.preempt_tokens = 0;
+    s.resume_cached = -1;
+    s.recomputed = 0;
     /* A recycled slot keeps its struct, and the prefill figure is computed from admitted_us
      * whenever it is non-zero: left standing, it would date this request's first token to the
      * admission of whichever request held the slot before. The re-admission guard below needs
@@ -980,17 +984,13 @@ int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return 0;
     int64_t total = 0;
-    /* Doubling, since the blocks that free the top of the pool may be anywhere in the LRU order. */
+    /* Doubling, since the blocks that free the top of the pool may be anywhere in the LRU order.
+     * Use evict() (trim -> flush -> trim -> evict_lru) rather than reset() so host-tier entries
+     * are preserved instead of wiped. */
     for (int64_t n = 64; !enough(); n *= 2) {
-        const int64_t done = pc_->trim(n);
+        const int64_t done = pc_->evict(n);
         if (done <= 0) break;
         total += done;
-    }
-    /* What is left has no host copy to fall back on, or one still on its way. */
-    if (!enough()) {
-        const int64_t dropped = pc_->reset();
-        RAD_INFO("prefix cache: reset for room, %lld entries dropped", (long long)dropped);
-        total += dropped;
     }
     return total;
 }
@@ -1018,6 +1018,38 @@ int Scheduler::preempt_until(const std::function<bool()>& enough) {
         ++n;
     }
     return n;
+}
+
+bool Scheduler::preempt_highest_above(int64_t target_loan) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (running_.empty()) return false;
+    int32_t victim = -1;
+    int64_t best_blk = -1;
+    uint64_t best_arrival = 0;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req) continue;
+        int64_t slot_max = -1;
+        for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+            if (kvgeom_.g[g].kind != RAD_KV_FULL || kv_->total_blocks((int32_t)g) <= 0) continue;
+            const int64_t mark = kv_->flex_mark_blocks((int32_t)g, target_loan);
+            for (int32_t b : kv_->block_table(s.req->id, (int32_t)g))
+                if (b >= mark && b > slot_max) slot_max = b;
+        }
+        if (slot_max >= 0 && (slot_max > best_blk ||
+                              (slot_max == best_blk && s.arrival > best_arrival))) {
+            victim = slot;
+            best_blk = slot_max;
+            best_arrival = s.arrival;
+        }
+    }
+    if (victim < 0) return false;
+    if (victim != running_.back()) {
+        running_.erase(std::find(running_.begin(), running_.end(), victim));
+        running_.push_back(victim);
+    }
+    (void)preempt_back();
+    return true;
 }
 
 int Scheduler::release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
@@ -1596,6 +1628,10 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
         o.priority        = r.priority;
         o.held_s          = s.held_us ? (double)(now - s.held_us) / 1e6 : -1.0;
         o.wait_why        = s.wait_why;
+        o.preempts        = s.preempts;
+        o.preempt_tokens  = s.preempt_tokens;
+        o.resume_cached   = s.resume_cached;
+        o.recomputed      = s.recomputed;
         o.queue_pos       = -1;
         for (size_t k = 0; k < waiting_.size(); ++k)
             if (waiting_[k] == s.slot) { o.queue_pos = (int32_t)k; break; }
@@ -2371,6 +2407,10 @@ bool Scheduler::preempt_back() {
     const bool published = publish_prefix(s);
     /* Lost only when not published: published KV is the cache's now, counted if it gives it up. */
     if (!published) m_.preempted_tokens += r.n_computed;
+    /* (local) What it had computed, so the re-admission can say how much the cache gave back. */
+    ++s.preempts;
+    s.preempt_tokens = r.n_computed;
+    s.resume_cached = -1;
     /* Its blocks go: a copy out of them stops here, and starts over once the recompute (which
      * adopts what was just published) is back at the prompt's end. */
     export_end(s);
@@ -2381,6 +2421,7 @@ bool Scheduler::preempt_back() {
     r.n_accepted = 0;
     r.state = ReqState::Preempted;
     s.preempted_us = mono_us();
+    s.flex_wait_us = 0;
     server::sink_preempted(r.sink);
     s.drafter_reset();
     /* Also clear the request's own window. The sampler stages 1 + Request::n_draft rows
@@ -2797,6 +2838,21 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (!s.admitted_us) s.admitted_us = mono_us();   /* first admission; a re-admit after
                                                      * preemption keeps the original stamp */
     s.preempted_us = 0;
+    /* (local) The first admission after a preemption: how much of what it had computed came back
+     * from the prefix cache, and how much it must compute again. */
+    if (s.preempts > 0 && s.resume_cached < 0) {
+        s.resume_cached = std::min<int64_t>(r.n_cached, s.preempt_tokens);
+        const int64_t again = s.preempt_tokens - s.resume_cached;
+        s.recomputed += again;
+        ++m_.preempt_resumes;
+        m_.preempt_resume_tokens += s.preempt_tokens;
+        m_.preempt_resume_cached += s.resume_cached;
+        m_.preempt_recomputed += again;
+        RAD_INFO("request %llu resumes after preemption: %lld of the %lld tokens it had computed "
+                 "come from the prefix cache, %lld are computed again",
+                 (unsigned long long)r.id, (long long)s.resume_cached,
+                 (long long)s.preempt_tokens, (long long)again);
+    }
     s.running = true;
     server::sink_admitted(r.sink);
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
@@ -3311,6 +3367,7 @@ const RadBatch* Scheduler::step(int* status) {
 
     int64_t budget = cfg_.max_tok;
     bool preempted_here = false;
+    bool flex_held = false;   /* (local) a running request waits for the fleet this step */
     /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, with the
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing
      * decoding there is nothing to give steps to, and the hold is dropped. */
@@ -3590,14 +3647,44 @@ const RadBatch* Scheduler::step(int* status) {
          * that would be re-admitted last anyway. Reclaiming from the cache is tried first, but
          * only kEvictRounds times; past that the shortfall is preemption's to fix. */
         int evict_rounds = 0;
-        bool failed = false, yielded = false, wait_export = false;
-        while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+        bool failed = false, yielded = false, wait_export = false, held = false;
+        /* (local) Set by the KV manager when the shortfall is one the fleet could cover: a flex
+         * cache whose whole carve holds the growth, short only of what the fleet can back now. */
+        bool fleet_short = false;
+        while (kv_->ensure_admission(r.id, r.n_computed + want, r.n_computed, &fleet_short) < 0) {
             /* The cache gives blocks back before a running request does: a cached prefix saves
              * work done once, a running request is work in flight. Nothing else releases the
              * cache's references, so this also keeps publishing from leaking. */
             if (++evict_rounds <= kEvictRounds && pc_ && cfg_.prefix_cache &&
                 pc_->evict(kEvictBlocks) > 0)
                 continue;
+            /* (local) --flex-wait-ms: a growth the fleet could back later waits in place. The
+             * other running requests keep running and their blocks come back as they finish, and
+             * the fleet's room can grow; preempting them instead throws their work away and,
+             * once this request runs alone, fails it with room it could have had. Past the wait
+             * the shortfall is preemption's to fix, as before (flex_wait_us < 0 until the growth
+             * is met or the request leaves the running set). */
+            if (fleet_short && cfg_.flex_wait_ms > 0 && s.flex_wait_us >= 0) {
+                const int64_t now = mono_us();
+                if (s.flex_wait_us == 0) {
+                    s.flex_wait_us = now;
+                    ++m_.flex_waits;
+                    RAD_INFO("request %llu waits for the fleet to grow the KV cache to %lld tokens "
+                             "(up to %lld ms) instead of preempting",
+                             (unsigned long long)r.id, (long long)(r.n_computed + want),
+                             (long long)cfg_.flex_wait_ms);
+                }
+                if (now - s.flex_wait_us < cfg_.flex_wait_ms * 1000) {
+                    held = true;
+                    break;
+                }
+                ++m_.flex_wait_timeouts;
+                RAD_WARN("request %llu waited %lld ms for the fleet to grow the KV cache to %lld "
+                         "tokens; preempting instead",
+                         (unsigned long long)r.id, (long long)((now - s.flex_wait_us) / 1000),
+                         (long long)(r.n_computed + want));
+                s.flex_wait_us = -1;
+            }
             /* Never preempt a sequence whose GPU copy out is actively in flight (export_copy):
              * pick the backmost non-copying sequence at or behind `i`. If no other non-copying
              * sequence stands behind `i` and another running sequence has an in-flight copy out,
@@ -3653,6 +3740,7 @@ const RadBatch* Scheduler::step(int* status) {
          * or none. */
         if (failed || yielded) {
             if (capped_at == (int32_t)plan_.e.size()) capped_at = -1;
+            s.flex_wait_us = 0;
             continue;
         }
         if (wait_export) {
@@ -3660,6 +3748,22 @@ const RadBatch* Scheduler::step(int* status) {
             ++i;
             continue;
         }
+        /* (local) Held for the fleet: it keeps its blocks and its place, takes nothing this step,
+         * and admission stays shut so the blocks the others free come to it. A decode row's
+         * draft for this step is dropped; the next step proposes again. */
+        if (held) {
+            if (!prefill) { s.n_draft = 0; s.draft_ngram = false; s.draft_suffix = false; }
+            flex_held = true;
+            ++i;
+            continue;
+        }
+        if (s.flex_wait_us > 0) {
+            const int64_t waited_ms = (mono_us() - s.flex_wait_us) / 1000;
+            m_.flex_wait_ms += waited_ms;
+            RAD_INFO("request %llu: the KV cache grew after %lld ms of waiting",
+                     (unsigned long long)r.id, (long long)waited_ms);
+        }
+        s.flex_wait_us = 0;
 
         StepEntry e;
         e.req = &r;
@@ -3718,7 +3822,12 @@ const RadBatch* Scheduler::step(int* status) {
     /* ---------------------------------------------------------- admission */
     /* Skipped in a step that preempted: the pool just refused a request that already had blocks,
      * so it would refuse a new one, and the queue's front is now the preempted request. */
-    if (!preempted_here && !hold_prefill) {
+    {
+        int64_t n_waiting = 0;
+        for (int32_t slot : running_) if (reqs_[(size_t)slot]->flex_wait_us > 0) ++n_waiting;
+        m_.flex_waiting = n_waiting;
+    }
+    if (!preempted_here && !hold_prefill && !flex_held) {
         /* Throughput: the cheapest to start first, the aged before them (score_waiting). The walk
          * below then holds the queue behind a request that cannot be admitted, as in arrival
          * order: what stands behind it costs more, and an aged one gets the room it waits for. */
@@ -6077,14 +6186,18 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.n_kv_groups = (int)gs.size();
     if (m.n_kv_groups > RAD_SCHED_MAX_KV_GROUPS) m.n_kv_groups = RAD_SCHED_MAX_KV_GROUPS;
     for (int i = 0; i < m.n_kv_groups; ++i) {
-        /* Against the carve and what is held of it, not the live mark. An elastic pool grows
-         * back on demand, so a released block is neither occupied nor unavailable; counting it
-         * would make an idle server read nearly full and turn the pool's own arbitration into
-         * apparent workload pressure for anything watching kv_util. */
-        const int64_t tot = kv_->total_blocks(i);
-        const int64_t fr  = tot - kv_->held_blocks(i);
+        /* Report real elastic capacity (held + available, i.e. backed + recallable flex room)
+         * for lendable full-attention groups instead of the virtual VMem carve (which can be
+         * max_seqs * max_ctx = 1M+ tokens). Without flex, held + available equals total_blocks. */
+        const int64_t total = kv_->total_blocks(i);
+        const int64_t held  = kv_->held_blocks(i);
+        const int64_t tot   = (gs[(size_t)i].decl.kind == RAD_KV_FULL && kv_->block_tokens(i) > 0)
+            ? std::min(total, held + kv_->available_blocks(i))
+            : total;
+        const int64_t fr    = std::max<int64_t>(tot - held, 0);
         m.kv[i].name = gs[(size_t)i].name.c_str();
         m.kv[i].blocks_total = tot;
+        m.kv[i].blocks_carve = total;
         m.kv[i].blocks_free = fr;
         m.kv[i].utilisation = tot > 0 ? (float)(1.0 - (double)fr / (double)tot) : 0.0f;
         m.kv[i].block_tokens = kv_->block_tokens(i);
@@ -6096,6 +6209,14 @@ SchedMetrics Scheduler::metrics_locked() const {
     /* Zero on a server whose groups are all resident. */
     m.kv_resident_blocks = kv_->stream_resident_blocks();
     m.kv_stream_misses   = kv_->stream_misses();
+    {
+        const auto ff = kv_->flex_figures();
+        m.kv_short_peak_blocks = ff.short_peak_blocks;
+        m.kv_loan_tokens = ff.loan_tokens;
+        m.flex_grow_granted = ff.granted;
+        m.flex_grow_refused_zero_room = ff.refused_zero_room;
+        m.flex_grow_refused_short_room = ff.refused_short_room;
+    }
     m.kv_stream_bytes_in = kv_->stream_bytes_in();
 
     if (pc_) { m.prefix_evictions = pc_->evictions();

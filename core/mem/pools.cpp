@@ -182,6 +182,10 @@ int Pool::decommit(int64_t off, int64_t bytes) {
     return vm_.decommit(off, bytes);
 }
 
+int64_t Pool::decommit_bytes(int64_t off, int64_t bytes) const {
+    return elastic_ ? vm_.decommit_bytes(off, bytes) : 0;
+}
+
 std::string Pool::report() const {
     std::string s = fmt("%-14s %10s budget, %10s used, %10s free\n",
                         name_.c_str(), humanb(bytes_).c_str(), humanb(used_).c_str(),

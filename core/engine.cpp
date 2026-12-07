@@ -390,6 +390,8 @@ void Engine::flex_service() {
         flex_cv_.notify_all();
         return;
     }
+    /* Release any finished requests' deferred blocks before measuring free room. */
+    if (sched_.has_deferred()) sched_.release_deferred();
     /* The experts' loan first: giving it back is an address change for each unit in it. */
     const int64_t xgot = xflex_give(flex_want_);
     if (xgot < 0) {
@@ -406,35 +408,100 @@ void Engine::flex_service() {
         return;
     }
     KVManager& k0 = ranks_[0]->kv;
-    const int64_t tb = std::max<int64_t>(k0.flex_token_bytes(), 1);
-    const int64_t want = (flex_want_ - xgot + tb - 1) / tb;
+    const int64_t need_kv = flex_want_ - xgot;
     const int64_t floor_loan = k0.flex_floor_loan();
     const int64_t cur = sched_.locked([&] { return k0.loan_tokens(); });
-    /* spare_tokens() counts from the top of the carve, and a flex carve's top is the unbacked
-     * reservation: what is free below the live mark is that less the loan. Never below the floor
-     * the claim pays for. */
+    /* Size `want` against actual VMem::decommit extents across all ranks with lendable groups so
+     * inward 2 MiB granule rounding never leaves the fleet a few MiB short. */
+    int64_t want = 0;
+    bool any_rank = false;
+    std::vector<bool> active(ranks_.size(), false);
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        bool has = false;
+        const int64_t rw = ranks_[i]->kv.flex_tokens_for_release(cur, need_kv, &has);
+        active[i] = has;
+        if (has) {
+            want = any_rank ? std::max(want, rw) : rw;
+            any_rank = true;
+        }
+    }
+    if (!any_rank) want = k0.flex_tokens_for_release(cur, need_kv);
+    /* spare_tokens_peek() reads without decaying short_peak_ across predicate checks. */
     auto room_locked = [&] {
-        return std::max<int64_t>(std::min(k0.spare_tokens() - cur, floor_loan - cur), 0);
+        return std::max<int64_t>(std::min(k0.spare_tokens_peek() - cur, floor_loan - cur), 0);
     };
     auto room = [&] { return sched_.locked(room_locked); };
     int64_t spare = room();
     /* What the floor lets go however empty the cache is. Past that, evicting or preempting costs
      * conversations and frees nothing the fleet can have. */
     const int64_t goal = std::min(want, std::max<int64_t>(floor_loan - cur, 0));
+    const int64_t target_loan = cur + goal;
+    /* Wall-clock budget for synchronous host-tier flushes: 3 s for Phase A, plus at least 500 ms
+     * per Phase B victim up to a 7 s hard cap (well under Fleet's 10 s wait). */
+    const uint64_t t0 = rad_mono_ns();
+    const uint64_t deadline_ns = t0 + 3000ull * 1000000ull;
+    const uint64_t hard_cap_ns = t0 + 7000ull * 1000000ull;
+
+    /* Phase A: reclaim idle VRAM entries at or above the target mark BEFORE preempting live
+     * requests. Trim already-host-backed entries first, then synchronously flush pending copies
+     * to host RAM and trim again; only uncopied VRAM-only unheld stragglers above the mark are
+     * erased (host-tier entries and waiting requests' held_ chains are always preserved). */
     if (spare < goal && cfg_.prefix_cache) {
-        (void)sched_.evict_prefix_until([&] { return room_locked() >= goal; });
+        (void)sched_.locked([&] { return ranks_[0]->prefix.reclaim_above(target_loan, false); });
         spare = room();
+        if (spare < goal) {
+            (void)flush_copies_unlocked(/*drain_all=*/true, deadline_ns);
+            (void)sched_.locked([&] { return ranks_[0]->prefix.reclaim_above(target_loan, false); });
+            spare = room();
+        }
+        if (spare < goal) {
+            (void)sched_.locked([&] { return ranks_[0]->prefix.reclaim_above(target_loan, true); });
+            spare = room();
+        }
     }
+
+    /* Phase B: preempt one top-block victim at a time, synchronously flushing its published KV
+     * to host RAM and trimming above-mark blocks after EACH victim so a second runner whose
+     * blocks sit below the mark is spared. */
     if (spare < goal && flex_preempt_) {
-        const int n = sched_.preempt_until([&] { return room_locked() >= goal; });
-        if (sched_.has_deferred()) sched_.release_deferred();
-        if (n > 0)
+        int preempted = 0;
+        while (spare < goal && sched_.preempt_highest_above(target_loan)) {
+            ++preempted;
+            if (sched_.has_deferred()) sched_.release_deferred();
+            if (cfg_.prefix_cache) {
+                const uint64_t v_deadline = std::min<uint64_t>(
+                    hard_cap_ns, std::max<uint64_t>(deadline_ns, rad_mono_ns() + uint64_t(500) * 1000000));
+                (void)flush_copies_unlocked(/*drain_all=*/true, v_deadline);
+                (void)sched_.locked([&] { return ranks_[0]->prefix.reclaim_above(target_loan, false); });
+                spare = room();
+                if (spare < goal) {
+                    (void)sched_.locked([&] { return ranks_[0]->prefix.reclaim_above(target_loan, true); });
+                    spare = room();
+                }
+            } else {
+                spare = room();
+            }
+        }
+        if (preempted > 0)
             RAD_INFO("flex: %d running request(s) go back to the queue so a higher-priority model "
-                     "takes the cache", n);
-        spare = room();
+                     "takes the cache", preempted);
+    }
+
+    /* Guarantee every issued D2H copy stream is idle before unbacking VMem stripes. */
+    const int post_drain = drain_streams();
+    if (post_drain < 0) {
+        flex_status_ = post_drain;
+        flex_done_ = true;
+        flex_cv_.notify_all();
+        return;
     }
     const int64_t take = std::min(goal, spare);
-    const int64_t before = ranks_[0]->pools.kv().committed();
+    std::vector<int64_t> before(ranks_.size(), 0);
+    bool any_backed_ahead = false;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        before[i] = ranks_[i]->pools.kv().committed();
+        if (take == 0 && ranks_[i]->kv.flex_decommit_bytes(cur) > 0) any_backed_ahead = true;
+    }
     if (take > 0 && sched_.locked([&] { return k0.set_loan(cur + take); }) == RAD_OK) {
         for (size_t i = 1; i < ranks_.size(); ++i) (void)ranks_[i]->kv.set_loan(cur + take);
         for (auto& r : ranks_) {
@@ -444,8 +511,24 @@ void Engine::flex_service() {
                          r->index, rad_strerror(rc), rad_dev_last_error());
         }
         (void)rad_dev_set(ranks_[0]->device);
+    } else if (take == 0 && any_backed_ahead) {
+        for (auto& r : ranks_) {
+            (void)rad_dev_set(r->device);
+            if (const int rc = r->kv.flex_unback_above(cur); rc < 0)
+                RAD_WARN("flex: rank %d could not unback backed-ahead cache above the mark: %s (%s)",
+                         r->index, rad_strerror(rc), rad_dev_last_error());
+        }
+        (void)rad_dev_set(ranks_[0]->device);
     }
-    flex_got_ = xgot + std::max<int64_t>(before - ranks_[0]->pools.kv().committed(), 0);
+    int64_t kv_got = 0;
+    bool got_init = false;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        if (any_rank && !active[i]) continue;
+        const int64_t d = std::max<int64_t>(before[i] - ranks_[i]->pools.kv().committed(), 0);
+        kv_got = got_init ? std::min(kv_got, d) : d;
+        got_init = true;
+    }
+    flex_got_ = xgot + kv_got;
     RAD_INFO("flex: asked for %s, the cache could give %lld of %lld tokens, gave back %s",
              humanb(flex_want_).c_str(), (long long)take, (long long)want, humanb(flex_got_).c_str());
     flex_done_ = true;
@@ -2958,7 +3041,26 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
  * A request that cannot wait for a shrink takes the blocks at once through a callback into every
  * slab (KVManager::set_reclaim, installed in start()). */
 void Engine::loan_tick(bool idle) {
-    if (!lending_) return;
+    if (!lending_) {
+        /* (local) A flex cache has no lending arbiter, and the arbiter's spare_tokens() is what
+         * decays the shortfall peak. Decay it here on the same 100 ms clock, after every step and
+         * while idle, under the scheduler's lock (flex_service and the prefix cache read the
+         * buffer under it). Without this the largest shortfall since start stays the buffer of
+         * every growth, and the fleet refuses growths the request itself does not need. */
+        if (broker_ && !ranks_.empty() && ranks_[0]->kv.flex()) {
+            const uint64_t now = rad_mono_ns();
+            /* (local) --flex-wait-ms: the fleet's room, which KVManager::available_blocks reads
+             * before any growth asks, is otherwise ticked only between unpipelined steps; a
+             * request held for the fleet behind pipelined decoders would read a stale figure. */
+            flex_room_tick(now);
+            if (now - flex_decay_ns_ >= 100000000ull) {
+                flex_decay_ns_ = now;
+                const auto lk = sched_.hold();
+                ranks_[0]->kv.decay_short_peak();
+            }
+        }
+        return;
+    }
     const uint64_t now = rad_mono_ns();
     if (now - loan_last_ns_ < 100000000ull) return;    /* 100 ms */
     loan_last_ns_ = now;
@@ -3367,6 +3469,14 @@ void Engine::expire_tick(uint64_t now_ns) {
 }
 
 bool Engine::flush_copies() {
+    return flush_copies_impl(/*locked=*/true, /*drain_all=*/false, 0);
+}
+
+bool Engine::flush_copies_unlocked(bool drain_all, uint64_t deadline_ns) {
+    return flush_copies_impl(/*locked=*/false, drain_all, deadline_ns);
+}
+
+bool Engine::flush_copies_impl(bool locked, bool drain_all, uint64_t deadline_ns) {
     if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
     if (export_inflight_.load(std::memory_order_acquire) > 0) return false;
     TierPump& P = *pump_;
@@ -3378,9 +3488,12 @@ bool Engine::flush_copies() {
         IdleTiers& t; uint64_t t0; bool worked = false;
         ~Note() { if (worked) t.note_flush((int64_t)(rad_mono_ns() - t0)); }
     } note{lead.tiers, t0};
-    /* Bounded: each round lands one batch of P.max_copy entries; a larger shortfall cannot be
-     * relieved in one step. */
-    for (int round = 0; round < 64; ++round) {
+    const int max_rounds = drain_all ? 4096 : 64;
+    std::vector<TierJob> drops;
+    /* Loop exits ONLY after waiting and clearing P.copy so no in-flight copy can ever race
+     * subsequent evictions or VMem unback. When !locked, sched_.hold() guards only bookkeeping
+     * (plan_flush_step / report_pass) while wait_copy and issue_copy run outside mu_. */
+    for (int round = 0;; ++round) {
         if (!P.copy.empty()) {
             note.worked = true;
             bool good = true;
@@ -3390,13 +3503,37 @@ bool Engine::flush_copies() {
             }
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
             const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
-            if (report_tier_jobs(P.copy, ok, rad_mono_ns()) < 0) return false;
+            int rpt = RAD_OK;
+            if (locked) {
+                rpt = report_tier_jobs(P.copy, ok, rad_mono_ns());
+            } else {
+                const auto lk = sched_.hold();
+                rpt = report_tier_jobs(P.copy, ok, rad_mono_ns());
+            }
             P.copy.clear();
+            if (rpt < 0) return false;
             landed = landed || good;
         }
-        if (!lead.tiers.writeback_waiting()) break;
-        lead.tiers.plan_writeback(P.max_copy, &P.copy);
-        if (P.copy.empty()) break;
+        if (round >= max_rounds) break;
+        if (deadline_ns > 0 && rad_mono_ns() >= deadline_ns) break;
+
+        drops.clear();
+        bool any = false;
+        if (locked) {
+            /* Locked flush serves restore_plan/evict, whose contract promises never to drop
+             * another conversation's host-only entry: pass drop_budget = 0. */
+            any = lead.tiers.plan_flush_step(P.max_copy, /*drop_budget=*/0, &P.copy, &drops);
+        } else {
+            const auto lk = sched_.hold();
+            any = lead.tiers.plan_flush_step(P.max_copy, P.slow_budget, &P.copy, &drops);
+            if (!drops.empty()) {
+                const std::vector<char> ok(drops.size(), 1);
+                if (report_tier_jobs(drops, ok, rad_mono_ns()) < 0) return false;
+            }
+        }
+        if (!any) break;
+        if (P.copy.empty()) continue;   /* starved drops just freed host slots; retry writeback */
+
         issue_planned_copy(P);
     }
     return landed;

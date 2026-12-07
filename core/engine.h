@@ -1368,9 +1368,13 @@ private:
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
-    /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
-     * eviction that would otherwise erase what the copies cover. True when any landed. */
+    /* Issue and land every waiting host copy now. flush_copies() runs under the scheduler's lock
+     * (from PCBinding::flush_fn); flush_copies_unlocked() takes sched_.hold() per round and waits
+     * on device copies outside the lock (from Engine::flex_service), never returning with a copy
+     * still in flight. True when any landed. */
     bool flush_copies();
+    bool flush_copies_unlocked(bool drain_all, uint64_t deadline_ns);
+    bool flush_copies_impl(bool locked, bool drain_all, uint64_t deadline_ns);
     /* --prefix-cache-save: what a saved cache must match to be loaded, the load before the step
      * loop starts, and the save after it stopped (PrefixCache::save). */
     std::string prefix_file_identity() const;
@@ -1393,6 +1397,7 @@ private:
     void loan_tick(bool idle);
     bool     lending_ = false;
     uint64_t loan_last_ns_ = 0;
+    uint64_t flex_decay_ns_ = 0;   /* (local) loan_tick's flex branch: the shortfall peak's decay */
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a

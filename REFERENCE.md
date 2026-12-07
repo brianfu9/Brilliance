@@ -205,6 +205,8 @@ Read by `core/fleet/config.cpp`; durations are `250ms`, `30s`, `30m` or `2h`. A 
 | `scheduler` | the fleet scheduler's level |  | map | operator | `core/fleet/config.cpp:71` |
 | `load-timeout` | under `scheduler:`: how long a request waits for its model to load | 120s | duration | operator | `core/fleet/config.cpp:601` |
 | `swap-hold` | under `scheduler:`: while another model waits to load, a busy model that would be evicted is held until it has no active or queued requests, up to this long into the waiter's wait; then eviction proceeds. Must be below `load-timeout`. A pinned or held model is never a candidate anyway | 0 (off) | duration | operator | `core/fleet/config.cpp:603` |
+| `idle-grace` | under `scheduler:` (local): a model keeps its cards this long after its last request, inside `swap-hold`, so a swap does not fall between two turns of a session | 0 (off) | duration | operator | `core/fleet/config.cpp:604` |
+| `preempt-drain` | under `scheduler:` (local): how long an exclusive partner drains when a `preempts` model outranks it; 0 uses `drain-timeout` | 0 (`drain-timeout`) | duration | operator | `core/fleet/config.cpp:605` |
 | `drain-timeout` | under `scheduler:`: how long a model being evicted may finish its requests | 30s | duration | operator | `core/fleet/config.cpp:602` |
 | `keepalive` | under `scheduler:`: the SSE comment interval while a request waits | 10s | duration | operator | `core/fleet/config.cpp:604` |
 | `stuck-exit` | under `scheduler:`: a device stuck this long ends the process; 0 never | 60s | duration | operator | `core/fleet/config.cpp:605` |
@@ -216,6 +218,7 @@ Read by `core/fleet/config.cpp`; durations are `250ms`, `30s`, `30m` or `2h`. A 
 | `pool` | on a model with no model source: a virtual id, its members tried in order, the first resident one answering (`via` names the id asked) | none | list of model names | operator | `core/fleet/config.cpp:69` |
 | `priority` | on a model: higher keeps VRAM and takes flex from lower | 0 | whole number | operator | `core/fleet/config.cpp:69` |
 | `pin` | on a model: never leaves VRAM | false | true \| false | operator | `core/fleet/config.cpp:69` |
+| `preempts` | on a model (local): this model outranks a held exclusive partner of lower priority; the partner drains for `preempt-drain` | false | true \| false | operator | `core/fleet/config.cpp:69` |
 | `ttl` | on a model: park after this long without requests | never | duration | operator | `core/fleet/config.cpp:69` |
 | `flex` | on a model: how far its KV and experts may shrink and grow for others: `{kv: {...}, experts: {...}}` | none | map | operator | `core/fleet/config.cpp:69` |
 | `kv` | under `flex:`: the KV range: `min-tokens`, `max-tokens`, `weight` |  | map | operator | `core/fleet/config.cpp:780` |
@@ -356,10 +359,10 @@ on Windows.
 | `prefill-tail-snapshot` | a model (or `defaults:`) | on (default): a prompt's last chunk ends where the next turn's linear-state snapshot goes (prefix resume nearest), leaving its last tokens a step of their own (a lone spanned prefill on a model that snapshots inside a step takes it inside the chunk, no step more); off: the last chunk runs to the prompt's end, one step fewer, and a next turn resumes up to an interval earlier | on | a mode | operator | `core/config.cpp:1082` |
 | `sched-policy` | a model (or `defaults:`) | the order waiting requests are admitted in: latency (default) in arrival order; throughput the one with the least prefill left after its prefix-cache hit first, so cached sessions keep decoding. Request priority still comes first in both. New in Radiance 2.6 | latency | latency \| throughput | operator | `core/config.cpp:734` |
 | `sched-max-wait-ms` | a model (or `defaults:`) | with `sched-policy: throughput`: a request waiting this long goes ahead of every request of its priority | 120000 | milliseconds | operator | `core/config.cpp:749` |
-| `admit-kv-reserve` | a model (or `defaults:`) | hold a new request until its whole prompt plus N tokens of output reserve fit beside every runner's remaining prompt and reserve; 0 is off | 0 (off) | whole number | operator | `core/config.cpp:734` |
-| `admit-backfill-ms` | a model (or `defaults:`) | how long smaller requests may pass a request held by `admit-kv-reserve` before the queue drains for it; 0 lets nothing pass | 0 | whole number (ms) | operator | `core/config.cpp:740` |
-| `admit-claimant` | a model (or `defaults:`) | on: the frontmost held waiter past `admit-backfill-ms` claims the next pool room and gates fillers so they cannot push its anchor later; inert without `admit-kv-reserve` and `admit-backfill-ms` | false | true \| false (a switch) | operator | `core/config.cpp:745` |
-| `admit-claimant-min-pct` | a model (or `defaults:`) | minimum share of the binding full KV group (0-100%) a held waiter must need to become a claimant; 0 lets any held waiter claim | 50 | 0-100 | operator | `core/config.cpp:752` |
+| `admit-kv-reserve` | a model (or `defaults:`) | hold a new request until its whole prompt plus N tokens of output reserve fit beside every runner's remaining prompt and reserve; 0 is off | 0 (off) | whole number | operator | `core/config.cpp:739` |
+| `admit-backfill-ms` | a model (or `defaults:`) | how long smaller requests may pass a request held by `admit-kv-reserve` before the queue drains for it; 0 lets nothing pass | 0 | whole number (ms) | operator | `core/config.cpp:745` |
+| `admit-claimant` | a model (or `defaults:`) | on: the frontmost held waiter past `admit-backfill-ms` claims the next pool room and gates fillers so they cannot push its anchor later; inert without `admit-kv-reserve` and `admit-backfill-ms` | false | true \| false (a switch) | operator | `core/config.cpp:750` |
+| `admit-claimant-min-pct` | a model (or `defaults:`) | minimum share of the binding full KV group (0-100%) a held waiter must need to become a claimant; 0 lets any held waiter claim | 50 | 0-100 | operator | `core/config.cpp:757` |
 
 ### Prefix cache and state checkpoints
 
@@ -375,7 +378,9 @@ on Windows.
 | `checkpoint-slots` | a model (or `defaults:`) | linear-state or sliding-window snapshots the server holds in total, in pinned host memory. Default auto: what checkpoint-policy keeps for a max-model-len session, plus one, for each of max-num-seqs, within an eighth of host memory. N fixes the total; 0 keeps none Pinned host memory. | auto | whole number | operator | `core/config.cpp:1104` |
 | `checkpoint-policy` | a model (or `defaults:`) | which snapshots a session retains: geometric-backoff (default), tip-only, keep-all | geometric-backoff | name | operator | `core/config.cpp:1160` |
 | `prefix-cache-save` | a model (or `defaults:`) | keep the prefix cache across a graceful restart: when the server stops cleanly (Ctrl-Break through `tools\stop-server.ps1`) or the model unloads, write the host tier and the checkpoint slots to FILE; at start, load it if the model, build and KV layout match, then delete it. Nothing is written while serving. Needs `prefix-cache-mib`. The file is owner-only and is not read if anyone else can write it. New in Radiance 2.6 | off | file | operator | `core/config.cpp:908` |
-| `prefix-cache-file` | a model (or `defaults:`) | (local) save the live host KV blocks and the linear-state checkpoints to PATH on a clean unload or shutdown and restore them on the next load; the file is kept (delta writes), not deleted. kvsnap owns the file and refuses to start together with `prefix-cache-save`. | off | path | operator | `core/config.cpp:915` |
+| `prefix-cache-file` | a model (or `defaults:`) | (local) save the live host KV blocks and the linear-state checkpoints to PATH on a clean unload or shutdown and restore them on the next load; the file is kept (delta writes), not deleted. kvsnap owns the file and refuses to start together with `prefix-cache-save`. | off | path | operator | `core/config.cpp:943` |
+| `prefix-cache-file-checkpoints` | a model (or `defaults:`) | which checkpoints `prefix-cache-file` keeps: all, or tips (the deepest on each saved conversation chain; memory keeps every one) (local) | all | all \| tips | operator | `core/config.cpp:950` |
+| `prefix-cache-file-compact` | a model (or `defaults:`) | `prefix-cache-file` rewrites the whole file when it passes this percent of the live bytes (local) | 150 | 110 to 1000 | operator | `core/config.cpp:957` |
 | `prefix-cache-file-min-interval` | a model (or `defaults:`) | skip the `prefix-cache-file` save on a model unload within this many seconds of the model's last save; a shutdown always saves (local) | 0 | 0 to 86400 (0: every unload saves) | operator | `core/config.cpp:964` |
 | `prefix-cache-file-budget` | a model (or `defaults:`) | no `prefix-cache-file` save once the model's saves wrote this many GiB in the last 24 hours; any 24 hours write at most this plus one save (local) | 200 | 0 to 100000 (0 is no cap) | operator | `core/config.cpp:970` |
 | `checkpoint-dtype` | a model (or `defaults:`) | the precision a snapshot stores an f32 recurrent state in: bf16 and f16 about halve a slot, so the same memory holds about twice the snapshots, and a resume then rounds the state once. The live state is not narrowed. New in Radiance 2.6 | f32 | f32 \| bf16 \| f16 | operator | `core/config.cpp:1118` |
@@ -507,7 +512,7 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 | `max-source-pixels` | a model (or `defaults:`) | the largest image or video frame the decoder accepts, before any resize (default 67108864). The media flags above default to what the container states, and do nothing for a model that takes no media | 67108864 | whole number | operator | `core/config.cpp:1633` |
 | `image-gen-max-pixels` | a model (or `defaults:`) | an image generator's largest image, in pixels (1048576: 1024 x 1024). Default: the model's. Its per-image buffers, and the activation arena with them, are sized for it; larger requests are refused | the model's | whole number | operator | `core/config.cpp:1421` |
 | `image-gen-max-refs` | a model (or `defaults:`) | the reference pictures an image generator takes a request. Default: the model's; its conditioning buffers are sized for them | the model's | whole number | operator | `core/config.cpp:1426` |
-| `mm-audio-frames` | a model (or `defaults:`) | mel frames one audio encoder pass carries (Qwen3-ASR: 104 frames/s). Default auto: the model's pass (3120 = 30 s). 0 disables audio | auto (the model's) | whole number | operator | `core/config.cpp:1421` |
+| `mm-audio-frames` | a model (or `defaults:`) | mel frames one audio encoder pass carries (Qwen3-ASR: 104 frames/s). Default auto: the model's pass (3120 = 30 s). 0 disables audio | auto (the model's) | whole number | operator | `core/config.cpp:1486` |
 
 ### Measurement, calibration and debugging (developer)
 
@@ -715,7 +720,13 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | with the CPU tail: watchdog events before the tail switches itself off | 3 | whole number above 0 | developer | `core/runtime/cputail.cpp:439` |
 | `RADIANCE_CPU_TAIL_TEST_STALL` | with the CPU tail: stalls rank 0's workers 2.5 s once at this layer, to prove the watchdog path (tests only) | off | layer number | developer | `core/runtime/cputail.cpp:434` |
 | `RADIANCE_CPU_TAIL_TEST_STALL_AFTER` | with `RADIANCE_CPU_TAIL_TEST_STALL`: the jobs before the stall | 20000 | whole number | developer | `core/runtime/cputail.cpp:435` |
-| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:6520` |
+| `RADIANCE_MEDIA_OUT` | folder where finished generated images (`images/`) and videos (`videos/`) are saved with a shared zero-padded index (`.index`) | unset (disabled) | folder path | operator | `core/engine.cpp:6899` |
+| `RADIANCE_H3_LANES` | MiniMax-H3: the lanes kept at once, at most the plugin's own (local) | the plugin's (2) | 1 or more | operator | `arch/minimaxh3/minimaxh3.cpp:221` |
+| `RADIANCE_H3_MAX_AREA` | MiniMax-H3: a smaller pixel limit for one frame (local) | the plugin's | pixels | operator | `arch/minimaxh3/minimaxh3.cpp:205` |
+| `RADIANCE_HISTORY_DIR` | folder where finished request logs (`<model>.jsonl`) and fleet off-switch state (`fleet-off.json`) are kept across restarts (local) | unset (in-memory only) | folder path | operator | `core/fleet/fleet.cpp:3785` |
+| `RADIANCE_HISTORY_BODIES` | 0 stops keeping request and reply bodies beside the request log (local) | kept | 0 or unset | operator | `core/server/server.cpp:1301` |
+| `RADIANCE_HISTORY_BODIES_MIB` | the cap of the stored request and reply bodies (local) | 2048 | MiB (0 keeps none) | operator | `core/fleet/fleet.cpp:3791` |
+| `RADIANCE_DASHBOARD_PAGE` | built HTML file (`dist/index.html`) served in place of the compiled-in dashboard page, re-read on each load (local) | unset (compiled-in page) | file path | operator | `core/server/dashboard.cpp:1028` |
 
 ### Calibration (for converting models)
 

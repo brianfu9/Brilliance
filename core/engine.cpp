@@ -2,6 +2,7 @@
  * step loop and the server it runs under. Bring-up, the drafters and the buffer probe live in
  * their own files (engine_priv.h).
  */
+#include "util/disk_writes.h"
 #include "engine_priv.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
@@ -3682,6 +3683,21 @@ void Engine::kvsnap_load_file() {
 
     RAD_INFO("kv snap: persistence enabled at %s (stores unencrypted KV/token data on local disk; "
              "written only on clean unload/shutdown)", cfg_.prefix_cache_file.c_str());
+    /* (local) The maximum write pressure, as the write bound fixes it: one save writes at most the
+     * host tier plus its checkpoints, and any 24 hours at most the budget plus one save. */
+    {
+        const int64_t one = cfg_.prefix_cache_mib << 20;
+        const std::string per_day = cfg_.prefix_cache_file_budget_gib > 0
+            ? "at most " + humanb((cfg_.prefix_cache_file_budget_gib << 30) + one) +
+                  " in any 24 h (budget + one save)"
+            : std::string("no cap on bytes per day");
+        const std::string interval = cfg_.prefix_cache_file_min_interval_s > 0
+            ? "unload saves at most every " +
+                  std::to_string((long long)cfg_.prefix_cache_file_min_interval_s) + " s"
+            : std::string("every unload saves");
+        RAD_INFO("kv snap: write bound: one save <= %s (host tier) plus checkpoints; %s, shutdown "
+                 "saves always; %s", humanb(one).c_str(), interval.c_str(), per_day.c_str());
+    }
     /* v0.4.0: checkpoint slots live behind CheckpointStore. In memory mode its inner HostArena is
      * the pointer kvsnap took in v0.3.3; in disk mode mem_arena() is null, so no checkpoints are
      * read (design option A). Hold the scheduler lock while mutating the cache. */
@@ -3734,6 +3750,32 @@ void Engine::kvsnap_save_file() {
         RAD_INFO("kv snap: no request since the restore; kept %s as it is", cfg_.prefix_cache_file.c_str());
         return;
     }
+    /* (local) The write bound (kvsnap_save_gate): the budget over the last 24 hours, and the
+     * interval between unload saves when one is set. A skip keeps the older generation on disk
+     * for the next load. */
+    {
+        KvSnapGate g;
+        g.final_stop     = stop_final_.load(std::memory_order_relaxed);
+        g.since_last_s   = disk_writes::seconds_since_save(cfg_.served_model_name);
+        g.min_interval_s = cfg_.prefix_cache_file_min_interval_s;
+        g.written_24h    = disk_writes::save_bytes_24h(cfg_.served_model_name);
+        g.budget_bytes   = cfg_.prefix_cache_file_budget_gib << 30;
+        const std::string why = kvsnap_save_gate(g);
+        if (why == "budget") {
+            RAD_WARN("kv snap: save skipped: this model's saves wrote %s in the last 24 h, at or "
+                     "past --prefix-cache-file-budget %lld GiB; %s keeps its older generation",
+                     humanb(g.written_24h).c_str(), (long long)cfg_.prefix_cache_file_budget_gib,
+                     cfg_.prefix_cache_file.c_str());
+            return;
+        }
+        if (why == "interval") {
+            RAD_INFO("kv snap: save skipped on unload: the last save was %lld s ago, under "
+                     "--prefix-cache-file-min-interval %lld s; %s keeps its older generation",
+                     (long long)g.since_last_s, (long long)g.min_interval_s,
+                     cfg_.prefix_cache_file.c_str());
+            return;
+        }
+    }
     RAD_INFO("kv snap: saving (restored=%d, blocks %lld now / %lld at restore, sessions %lld / %lld, "
              "%lld request(s) admitted)", (int)snap_restored_, (long long)lead.prefix.size(),
              (long long)snap_blocks_, (long long)lead.prefix.sessions_tracked(),
@@ -3781,6 +3823,9 @@ void Engine::kvsnap_save_file() {
         /* (local) The write tally: this save's bytes onto the running total. */
         snap_written_total_.store((int64_t)snap_state_.written_total, std::memory_order_relaxed);
         snap_saves_.fetch_add(1, std::memory_order_relaxed);
+        /* (local) The fleet's write ledger, by model: survives a rewrite of the file. */
+        disk_writes::add("kvsnap:" + cfg_.served_model_name, res.bytes_written);
+        disk_writes::note_save(cfg_.served_model_name, res.bytes_written);
         if (snap_tally_since_.empty()) {
             const std::time_t tt = std::time(nullptr);
             std::tm tm{};
@@ -4522,10 +4567,21 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             /* Rebind every entry that came back, not only the leading run: the tiers already
              * marked each resident at its new blocks. A job's blocks are one per entry slot. */
             const std::vector<int32_t>& cg = pc.entry_groups();
+            /* (local) Tokens of entries the snapshot file restored, landing for the first time
+             * since the load: the prefill the file saved, counted once per entry (TierJob::
+             * from_file). `pos2` is the sum of (2p + 1) over their positions p, the quadratic
+             * half of a prefill cost a*n + b*n^2 (disk_writes::add_reuse). */
+            int64_t file_tok = 0, file_pos2 = 0;
+            const int64_t bs = pc.block_size();
             for (size_t i = 0; i < jobs.size(); ++i) {
                 TierJob& j = jobs[i];
                 if (!ok[i]) { res = RestoreResult::Cut; continue; }
                 const int rb = pc.rebind(j.key, j.blocks);
+                if (rb == RAD_OK && j.from_file && bs > 0) {
+                    const int64_t p0 = j.depth * bs, p1 = p0 + bs;
+                    file_tok += bs;
+                    file_pos2 += p1 * p1 - p0 * p0;
+                }
                 if (rb != RAD_OK) {
                     /* No entry to land in: release the reserved blocks and forget the tier record,
                      * which would otherwise release them later from under their next owner. */
@@ -4536,6 +4592,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 }
             }
             ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
+            if (file_tok > 0) disk_writes::add_reuse(cfg_.served_model_name, file_tok, file_pos2);
             return res;
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix

@@ -15,12 +15,14 @@
 #include "rad_test.h"
 
 #include "server/history.h"
+#include "util/disk_writes.h"
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <ctime>
 #include <fstream>
 #include <string>
 
@@ -371,6 +373,144 @@ int lines_of(const std::string& path) {
     return n;
 }
 }  // namespace
+
+/* (local) The write ledger counts by source and by day, keeps its days in its file across a
+ * restart, and adds what was counted before the file was read to what the file holds. */
+TEST(the_write_ledger_counts_by_source_and_survives_a_restart) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const std::string file = dir + "/disk-writes.json";
+    disk_writes::reset_for_test();
+    disk_writes::init(file);
+    disk_writes::add("kvsnap:qwen27b", 1000);
+    disk_writes::add("kvsnap:qwen27b", 500);
+    disk_writes::add("history", 20);
+    disk_writes::add("history", 0);     /* nothing written: no entry */
+    disk_writes::add("", 99);           /* no source: not counted */
+    REQUIRE(disk_writes::flush());
+    json r = disk_writes::report();
+    CHECK_EQ(r["total"]["kvsnap:qwen27b"].get<int64_t>(), (int64_t)1500);
+    CHECK_EQ(r["total"]["history"].get<int64_t>(), (int64_t)20);
+    CHECK_EQ((int)r["total"].size(), 2);
+    CHECK_EQ((int)r["days"].size(), 1);
+    CHECK(r["since"].is_string());
+
+    disk_writes::reset_for_test();       /* a restart */
+    disk_writes::add("bodies", 7);       /* counted before the file is read */
+    disk_writes::init(file);
+    disk_writes::add("history", 5);
+    r = disk_writes::report();
+    CHECK_EQ(r["total"]["kvsnap:qwen27b"].get<int64_t>(), (int64_t)1500);
+    CHECK_EQ(r["total"]["history"].get<int64_t>(), (int64_t)25);
+    CHECK_EQ(r["total"]["bodies"].get<int64_t>(), (int64_t)7);
+    disk_writes::reset_for_test();
+}
+
+/* (local) Every request row the history appends to its file is counted as a "history" write, to
+ * the byte: the line and its newline. */
+TEST(the_ledger_keeps_each_models_saves_of_the_last_24_hours_across_a_restart) {
+    /* (local) The write bound reads the bytes of the model's saves in the last 24 hours and the
+     * time of its newest save; both come back from the file after a restart. */
+    namespace dw = rad::disk_writes;
+    dw::reset_for_test();
+    const std::string path = (std::filesystem::temp_directory_path() / "dw_saves_test.json").string();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    dw::init(path);
+    CHECK_EQ(dw::save_bytes_24h("m"), 0ll);
+    CHECK_EQ(dw::seconds_since_save("m"), -1ll);
+    dw::note_save("m", 1000);
+    dw::note_save("m", 24);
+    dw::note_save("other", 7);
+    CHECK_EQ(dw::save_bytes_24h("m"), 1024ll);
+    CHECK_EQ(dw::save_bytes_24h("other"), 7ll);
+    CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
+    REQUIRE(dw::flush());
+    dw::reset_for_test();
+    CHECK_EQ(dw::seconds_since_save("m"), -1ll);
+    dw::init(path);
+    CHECK_EQ(dw::save_bytes_24h("m"), 1024ll);
+    CHECK(dw::seconds_since_save("m") >= 0 && dw::seconds_since_save("m") < 5);
+    CHECK_EQ(dw::seconds_since_save("none"), -1ll);
+    dw::reset_for_test();
+    /* A save older than the window no longer counts, but its time still feeds the interval. */
+    {
+        const int64_t old = (int64_t)std::time(nullptr) - 90000;
+        std::ofstream o(path, std::ios::binary | std::ios::trunc);
+        o << "{\"version\":1,\"saves\":{\"m\":[[" << old - 10 << ",500],[" << old << ",700]]}}";
+    }
+    dw::init(path);
+    CHECK_EQ(dw::save_bytes_24h("m"), 0ll);
+    CHECK(dw::seconds_since_save("m") >= 90000);
+    dw::note_save("m", 30);
+    CHECK_EQ(dw::save_bytes_24h("m"), 30ll);
+    dw::reset_for_test();
+    std::filesystem::remove(path, ec);
+}
+
+TEST(the_ledger_turns_file_reuse_into_saved_prefill_time_with_the_fitted_curve) {
+    /* (local) Requests whose prefill follows T(n) = 0.5 n + 1e-6 n^2 ms: the fit recovers the
+     * curve, and the tokens the file gave back become a*tokens + b*pos2 milliseconds. */
+    namespace dw = rad::disk_writes;
+    dw::reset_for_test();
+    dw::add_reuse("m", 16, 0);
+    {
+        const json r = dw::report(90);
+        const std::string day = r["reuse"]["days"].begin().key();
+        CHECK_EQ(r["reuse"]["days"][day]["m"]["tokens"].get<int64_t>(), 16);
+        CHECK(!r["reuse"]["days"][day]["m"].contains("saved_s"));   /* no curve yet */
+    }
+    std::vector<dw::PrefillSample> s;
+    auto T = [](double n) { return 0.5 * n + 1e-6 * n * n; };
+    for (int i = 0; i < 40; ++i) {
+        const double cached = 1000.0 * (i % 7) * 10, computed = 600.0 + 400.0 * i;
+        s.push_back({ computed, cached, T(cached + computed) - T(cached) });
+    }
+    s.push_back({ 2000, 0, 1e7 });     /* one request that waited behind others: trimmed */
+    s.push_back({ 100, 0, 50 });       /* too short to fit on */
+    dw::fit_prefill_cost("m", s);
+    const json r = dw::report(90);
+    REQUIRE(r["cost"].contains("m"));
+    CHECK(std::fabs(r["cost"]["m"]["a_ms"].get<double>() - 0.5) < 1e-3);
+    CHECK(std::fabs(r["cost"]["m"]["b_ms"].get<double>() - 1e-6) < 1e-9);
+    /* 16 tokens at positions 0..15: 0.5 * 16 + 1e-6 * 256 ms. */
+    dw::add_reuse("m", 16, 16 * 16);
+    const json r2 = dw::report(90);
+    CHECK_EQ(r2["reuse"]["total"]["m"]["tokens"].get<int64_t>(), 32);
+    CHECK(std::fabs(r2["reuse"]["total"]["m"]["saved_s"].get<double>() - 0.0) < 0.05);
+
+    /* The counts and the curve survive a restart through the file. */
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const std::string path = dir + "/disk-writes.json";
+    dw::reset_for_test();
+    dw::init(path);
+    dw::add_reuse("m", 1000000, 1000000LL * 1000000LL);
+    dw::fit_prefill_cost("m", s);
+    REQUIRE(dw::flush());
+    dw::reset_for_test();
+    dw::init(path);
+    const json r3 = dw::report(90);
+    CHECK_EQ(r3["reuse"]["total"]["m"]["tokens"].get<int64_t>(), 1000000);
+    /* 0.5 * 1e6 + 1e-6 * 1e12 ms = 1.5e6 ms = 1500 s. */
+    CHECK(std::fabs(r3["reuse"]["total"]["m"]["saved_s"].get<double>() - 1500.0) < 1.0);
+    dw::reset_for_test();
+}
+
+TEST(each_request_row_written_counts_in_the_write_ledger) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    disk_writes::reset_for_test();
+    {
+        History h;
+        h.set_dir(dir);
+        for (int i = 0; i < 3; ++i)
+            h.request_done("qwen27b", json::parse(R"({"t1": )" + std::to_string(1000 + i) + R"(, "out": 7})"));
+    }
+    const int64_t on_disk = (int64_t)std::filesystem::file_size(dir + "/qwen27b.jsonl");
+    CHECK_EQ(disk_writes::report()["total"].value("history", (int64_t)-1), on_disk);
+    disk_writes::reset_for_test();
+}
 
 /* (local) With a directory, the requests outlive the process: a new History reads them back,
  * numbers on from the last, and answers all of them as columns. */

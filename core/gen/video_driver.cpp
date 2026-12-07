@@ -461,11 +461,12 @@ int VideoDriver::lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab,
     return RAD_OK;
 }
 
-/* An upscaled request's keyframes, pinned on the grid its steps run on: encoded at the small size
- * before the prompt, then at the full size into the same slots once the upscale is done. */
+/* An upscaled request's keyframes, pinned on the grid its steps run on: non-keyframe references
+ * and small keyframes encode before the prompt, then only full-size keyframes re-encode into the
+ * same keyframe slots once the upscale is done. */
 int VideoDriver::plan_small_keys(Job& j, const VideoRequest& r, std::string* why) const {
     const RadVideoGenDecl& d = decl_;
-    std::vector<Job::EncItem> q;
+    std::vector<Job::EncItem> q, full_keys;
     int32_t eg[kEncGeomCap];
     for (const Job::EncItem& it : j.enc_q) {
         if (it.kind != RAD_ENC_KEYFRAME) continue;
@@ -481,13 +482,13 @@ int VideoDriver::plan_small_keys(Job& j, const VideoRequest& r, std::string* why
             return RAD_E_INVAL;
         }
         q.push_back({ it.kind, it.slot, it.ref, true });
+        full_keys.push_back(it);
     }
     /* The references and the song guide do not depend on the size: once, before the prompt. */
     for (const Job::EncItem& it : j.enc_q)
         if (it.kind != RAD_ENC_KEYFRAME) q.push_back(it);
     j.enc_pre = q.size();
-    for (const Job::EncItem& it : j.enc_q)
-        if (it.kind == RAD_ENC_KEYFRAME) q.push_back(it);
+    q.insert(q.end(), full_keys.begin(), full_keys.end());
     j.enc_q = std::move(q);
     return RAD_OK;
 }

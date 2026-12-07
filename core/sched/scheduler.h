@@ -59,6 +59,15 @@ struct SchedReq {
     uint64_t spec_steps = 0;
     uint64_t spec_tokens = 0;
     uint64_t spec_accepted = 0;
+    int64_t  held_us = 0;        /* when admission first held it for KV room (--admit-kv-reserve);
+                                  * 0 if never. Bounds how long others may pass it (--admit-backfill-ms). */
+    bool     claimed = false;    /* --admit-claimant: true once this waiter has been counted as a
+                                  * claimant (crossed the hold window). Reset on slot reuse. */
+    uint64_t jumped_claim_id = 0; /* --admit-claimant: request id of the claimant this runner jumped
+                                   * past, or 0. Excluded from minPre and eligible for reclaim if
+                                   * decode growth delays the claimant. */
+    uint8_t  wait_why = 0;       /* Scheduler::WaitWhy: what the last admission walk said, for
+                                  * the live request table only */
 
     /* The drafter's proposal for the next step, and the conv-window read cursor a rejection
      * moves rather than rolls back (§10). */
@@ -414,6 +423,23 @@ public:
         double   ttft_s = -1;          /* negative until the first token */
         double   prefill_s = -1;       /* first token minus admission; negative until both */
         double   decode_tps = 0;       /* this request's own, since its first token */
+        /* The queue's view, for a client drawing why a request waits. */
+        char     tag[24] = {};         /* Request::tag; a fixed buffer, so publishing never allocates */
+        int32_t  priority = 0;
+        int32_t  queue_pos = -1;       /* index in service order while waiting, else -1 */
+        double   held_s = -1;          /* since admission first held it for KV room; negative if never */
+        int      wait_why = 0;         /* WaitWhy, meaningful while waiting */
+        /* The full-attention tokens --admit-kv-reserve counts for it: held or needed context plus
+         * its output reserve, in whole blocks. 0 with the gate off. */
+        int64_t  admit_tokens = 0;
+    };
+    /* Why a waiting request was not admitted by the last walk. */
+    enum WaitWhy : uint8_t {
+        kWaitQueued = 0,   /* not reached: the step filled (batch, token budget) or a prefill held it */
+        kWaitKvHold,       /* --admit-kv-reserve: its prompt and reserve do not fit beside the batch */
+        kWaitKvRoom,       /* the pool cannot place it yet (a preempted recompute's whole-room wait) */
+        kWaitBehind,       /* a request ahead of it is held past its backfill window, or failed */
+        kWaitMedia,        /* its images or audio are still being encoded */
     };
     /* Oldest first, since the oldest is the one most likely stuck. Returns how many were
      * written. */
@@ -1261,6 +1287,38 @@ private:
     /* fresh_prefill_can_fit's paged test with every block only the cache holds counted as free:
      * false means no eviction can make the room, so the gate would refuse whatever it reclaims. */
     bool fresh_prefill_could_fit(const SchedReq& s) const;
+    /* --admit-kv-reserve: whether the pool can hold a new request's whole prompt plus the reserve
+     * beside what every running sequence, and every request this step already admitted, still needs (the rest of its prompt, or its next token,
+     * plus the reserve). Blocks only the prefix cache holds count as free, since admission can
+     * reclaim them; a block two sequences share counts once for each, which errs toward waiting.
+     * Full-attention groups only: a window group's pool is sized for every sequence's window
+     * (KVManager::window_pool_cap) and recycles the blocks below it, so it never binds. */
+    bool fresh_fits(const SchedReq& s) const;
+    /* The blocks fresh_fits counts for `s` in paged group `g`: a `fresh` request's whole prompt,
+     * or what an admitted one holds or still needs, plus its output reserve. */
+    int64_t gate_blocks(const SchedReq& s, size_t g, bool fresh) const;
+    /* --admit-claimant: is `s` big on the binding group — does its whole commitment alone take
+     * more than --admit-claimant-min-pct of that pool? (Default 50: the model's 2w > T.) */
+    bool claim_is_big(const SchedReq& s) const;
+    /* --admit-claimant: frontmost fresh big waiter held past --admit-backfill-ms, or -1. */
+    int32_t find_claimant(size_t* pos_out = nullptr) const;
+    /* --admit-claimant: capacity line-jump gate. True iff admitting `c` beside active runners
+     * still leaves claimant `h` fitting once any pre-claim runner (jumped_claim_id != h.id)
+     * finishes: G_c < G_h and G_h <= cap - (sumAll + G_c) + minPre on every full-attention group. */
+    bool claim_capacity_ok(const SchedReq& h, const SchedReq& c) const;
+    /* --admit-claimant: if a fresh claimant is held only because its own labelled jumpers (plus
+     * decode growth) occupy the pool, preempt those jumpers (priority ASC, newest-first; never
+     * higher priority than the claimant) until fresh_fits(h) so h is admitted in this same step.
+     * Returns true if any jumper was preempted. */
+    bool claim_reclaim_jumpers();
+    /* Higher-priority requests whose prompt length (seq_len()) is at most this many tokens bypass
+     * a lower-priority claimant's capacity gate (independent of admit-kv-reserve; still subject to
+     * fresh_fits and labelled with jumped_claim_id). */
+    static constexpr int64_t kHighPriBypassTokens = 4096;
+    static constexpr int64_t kClaimReclaimCooldownSteps = 8;
+    int64_t  step_seq_ = 0;
+    uint64_t claim_reclaim_id_ = 0;
+    int64_t  claim_reclaim_step_ = 0;
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();
@@ -1272,8 +1330,19 @@ private:
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
+    /* Positive sentinel from admit_one: a new request waits for KV room (--admit-kv-reserve).
+     * Smaller requests behind it may pass for --admit-backfill-ms; after that, nothing does. */
+    static constexpr int kAdmitHold = 2;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
+    /* --admit-claimant: the binding full-attention group — the paged full group with the fewest
+     * blocks; -1 when there is none, which leaves the policy inert. */
+    int32_t  claim_group_ = -1;
+    /* The claimant walk's order: positions in waiting_, claimant first, the rest by priority DESC,
+     * gated KV footprint ASC, then queue order. Reused across steps, like took_. */
+    std::vector<size_t> claim_order_;
+    /* Each waiting request's gated block commitment on claim_group_, keyed by queue position. */
+    std::vector<int64_t> claim_keys_;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
      * since std::stable_partition would take a temporary buffer from the allocator every step. */
     std::vector<StepEntry> part_;

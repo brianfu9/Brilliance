@@ -355,6 +355,10 @@ on Windows.
 | `prefill-tail-snapshot` | a model (or `defaults:`) | on (default): a prompt's last chunk ends where the next turn's linear-state snapshot goes (prefix resume nearest), leaving its last tokens a step of their own (a lone spanned prefill on a model that snapshots inside a step takes it inside the chunk, no step more); off: the last chunk runs to the prompt's end, one step fewer, and a next turn resumes up to an interval earlier | on | a mode | operator | `core/config.cpp:1082` |
 | `sched-policy` | a model (or `defaults:`) | the order waiting requests are admitted in: latency (default) in arrival order; throughput the one with the least prefill left after its prefix-cache hit first, so cached sessions keep decoding. Request priority still comes first in both. New in Radiance 2.6 | latency | latency \| throughput | operator | `core/config.cpp:734` |
 | `sched-max-wait-ms` | a model (or `defaults:`) | with `sched-policy: throughput`: a request waiting this long goes ahead of every request of its priority | 120000 | milliseconds | operator | `core/config.cpp:749` |
+| `admit-kv-reserve` | a model (or `defaults:`) | hold a new request until its whole prompt plus N tokens of output reserve fit beside every runner's remaining prompt and reserve; 0 is off | 0 (off) | whole number | operator | `core/config.cpp:734` |
+| `admit-backfill-ms` | a model (or `defaults:`) | how long smaller requests may pass a request held by `admit-kv-reserve` before the queue drains for it; 0 lets nothing pass | 0 | whole number (ms) | operator | `core/config.cpp:740` |
+| `admit-claimant` | a model (or `defaults:`) | on: the frontmost held waiter past `admit-backfill-ms` claims the next pool room and gates fillers so they cannot push its anchor later; inert without `admit-kv-reserve` and `admit-backfill-ms` | false | true \| false (a switch) | operator | `core/config.cpp:745` |
+| `admit-claimant-min-pct` | a model (or `defaults:`) | minimum share of the binding full KV group (0-100%) a held waiter must need to become a claimant; 0 lets any held waiter claim | 50 | 0-100 | operator | `core/config.cpp:752` |
 
 ### Prefix cache and state checkpoints
 

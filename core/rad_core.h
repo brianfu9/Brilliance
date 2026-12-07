@@ -935,6 +935,9 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+    /* The client's own id for this request (an X-Request-Tag header, at most 23 bytes), "" when
+     * absent. Echoed on /stats so a proxy can join its view of the request to the scheduler's. */
+    std::string          tag;
 
     /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
      * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
@@ -1059,6 +1062,27 @@ struct Config {
     enum class SchedPolicy : uint8_t { Latency, Throughput };
     SchedPolicy sched_policy = SchedPolicy::Latency;
     int64_t     sched_max_wait_ms = 120000;
+    /* --admit-kv-reserve: tokens of decode room admission keeps for every sequence. A new request
+     * waits in the queue until the pool can hold its whole prompt and every running sequence's
+     * remaining prompt, each plus this much output; requests behind it wait too, unless
+     * --admit-backfill-ms lets them pass. 0 = off: a new
+     * request is admitted on its next chunk's blocks and may be preempted as the batch grows. */
+    int64_t admit_kv_reserve = 0;
+    /* --admit-backfill-ms: how long requests behind one --admit-kv-reserve holds may be admitted
+     * past it when they fit. After that nothing passes it until it is admitted. 0 = never. */
+    int64_t admit_backfill_ms = 0;
+    /* --admit-claimant: the claimant policy (PLAN-admit-line-jump §6.8, "lindsay"). The frontmost
+     * big waiter held past --admit-backfill-ms is asked before everything else, ungated; every
+     * other admission must not move the wall time its pool room was committed to it (its anchor,
+     * stamped at first claim) later. Needs --admit-kv-reserve and --admit-backfill-ms: without
+     * holds there is no window clock and no claimant. Off by default. */
+    bool admit_claimant = false;
+    /* --admit-claimant-min-pct: how big a held waiter must be to become a claimant — its whole
+     * commitment must take more than this percent of the binding pool. 50 (default) is the
+     * model's 2w > T; 0 lets any waiter held past the window claim. The Lean bound
+     * (sbc_frontmost_bound) holds for any w <= T, so every value keeps the frontmost guarantee;
+     * a lower one replaces head-of-line blocking behind medium waiters with the anchor gate. */
+    int64_t admit_claimant_min_pct = 50;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

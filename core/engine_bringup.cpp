@@ -28,6 +28,7 @@
 #include "format/table_share.h"
 #include "format/table_warm.h"
 #include "rad_plugin.h"
+#include "mem/kvsnap.h"
 #include "mem/vram_budget.h"
 #include "kvstream/bringup.h"
 #include "kvstream/plan.h"
@@ -7005,6 +7006,80 @@ int Engine::configure_kv() {
             ranks_[0]->prefix.set_tiers(&T);
             /* Logged whether the tiers are on or off. */
             RAD_INFO("%s", T.report().c_str());
+
+            /* (local) Save-on-unload / load-on-bringup KV prefix cache snapshot. */
+            if (!cfg_.prefix_cache_file.empty()) {
+                if (ppc_) {
+                    RAD_WARN("kv snap: --prefix-cache-file %s disabled under process-per-card",
+                             cfg_.prefix_cache_file.c_str());
+                    kvsnap_meta_ = {};
+                } else if (!T.host_on()) {
+                    RAD_WARN("kv snap: --prefix-cache-file %s ignored because the host tier "
+                             "(--prefix-cache-mib) is off", cfg_.prefix_cache_file.c_str());
+                } else {
+                    const bool disk_ckpt = ck_store_.enabled() && ck_store_.disk_mode();
+                    const int64_t snap_ck_bytes = disk_ckpt ? 0 : ck_slot_bytes;
+                    if (disk_ckpt) {
+                        RAD_WARN("kv snap: --checkpoint-dir (disk mode) is active; saving entries "
+                                 "and sessions only (no checkpoints in %s)",
+                                 cfg_.prefix_cache_file.c_str());
+                    }
+                    uint64_t fp = 1469598103934665603ull;
+                    kvsnap_hash_i64(&fp, (int64_t)kvsnap_hash_model(cfg_.model));
+                    kvsnap_hash_str(&fp, meta_.arch_id ? meta_.arch_id : "");
+                    kvsnap_hash_str(&fp, meta_.name ? meta_.name : "");
+                    kvsnap_hash_str(&fp, meta_.quant ? meta_.quant : "");
+                    kvsnap_hash_i64(&fp, meta_.n_layers);
+                    kvsnap_hash_str(&fp, cfg_.kv_cache_dtype);
+                    kvsnap_hash_i64(&fp, (int64_t)ranks_.size());
+                    char theta[32];
+                    std::snprintf(theta, sizeof theta, "%.9g", (double)meta_.rope_theta);
+                    kvsnap_hash_str(&fp, theta);
+                    kvsnap_hash_str(&fp, rope_identity(meta_kv_k_, meta_kv_v_));
+                    kvsnap_hash_i64(&fp, ranks_[0]->prefix.block_size());
+                    kvsnap_hash_i64(&fp, geo_.checkpoint_interval);
+                    kvsnap_hash_i64(&fp, slot_bytes);
+                    kvsnap_hash_i64(&fp, layout.rep_bytes);
+                    for (int64_t v : layout.own_off) kvsnap_hash_i64(&fp, v);
+                    for (int64_t v : layout.own_bytes) kvsnap_hash_i64(&fp, v);
+                    for (int32_t g : cg) {
+                        const KVGroupPlan* gp = ranks_[0]->kv.plan(g);
+                        kvsnap_hash_i64(&fp, g);
+                        if (gp) {
+                            kvsnap_hash_i64(&fp, gp->n_layers);
+                            kvsnap_hash_i64(&fp, gp->layer_bytes_per_block());
+                            kvsnap_hash_i64(&fp, gp->replicated ? 1 : 0);
+                        }
+                    }
+                    kvsnap_hash_i64(&fp, snap_ck_bytes);
+                    for (const auto& rk : ranks_)
+                        kvsnap_hash_i64(&fp, disk_ckpt ? 0 : rk->kv.checkpoint_bytes());
+                    kvsnap_hash_v040_layout(&fp, ranks_[0]->kv.checkpoint_dtype(),
+                                            cfg_.state_cache_dtype, ranks_[0]->kv.plans());
+
+                    kvsnap_meta_.fingerprint         = fp;
+                    kvsnap_meta_.block_size          = ranks_[0]->prefix.block_size();
+                    kvsnap_meta_.entry_bytes         = slot_bytes;
+                    kvsnap_meta_.ckpt_bytes          = snap_ck_bytes;
+                    kvsnap_meta_.checkpoint_interval = geo_.checkpoint_interval;
+                    kvsnap_meta_.ttl_s               = cfg_.prefix_cache_ttl;
+                    kvsnap_meta_.ckpt_tips           = cfg_.prefix_cache_file_tips;
+                    kvsnap_meta_.compact_pct         = cfg_.prefix_cache_file_compact_pct;
+                    /* (local) What a block drafter's window would add to each checkpoint slot if
+                     * it rode there (KVGroupPlan::win_snap); off on a model with linear state. */
+                    for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+                        if (p.drafter && p.kind == RAD_KV_WINDOW && p.window_blocks > 0)
+                            RAD_INFO("kv snap: drafter window %s: %lld block(s) x %s = %s a "
+                                     "checkpoint (%s; slot now %s)", p.name.c_str(),
+                                     (long long)p.window_blocks, humanb(p.bytes_per_block).c_str(),
+                                     humanb(p.window_blocks * p.bytes_per_block).c_str(),
+                                     p.win_snap ? "in the slot" : "not in the slot",
+                                     humanb(snap_ck_bytes).c_str());
+                    RAD_INFO("kv snap: file keeps %s checkpoints; full rewrite above %lld %% of "
+                             "live bytes", cfg_.prefix_cache_file_tips ? "chain-tip" : "all",
+                             (long long)cfg_.prefix_cache_file_compact_pct);
+                }
+            }
         }
     }
 
@@ -7094,6 +7169,11 @@ std::string Engine::at_now() const { return startup_at(startup_begin_ns_, rad_mo
 
 int Engine::start() {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    if (!cfg_.prefix_cache_file.empty() && !cfg_.prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-file (kvsnap) and --prefix-cache-save write the same cache two "
+                "ways; give one");
+        return RAD_E_INVAL;
+    }
     std::unique_lock<std::mutex> bringup(g_bringup_mu);
     bringup_lk_ = &bringup;
     struct Forget { std::unique_lock<std::mutex>*& p; ~Forget() { p = nullptr; } } forget{ bringup_lk_ };

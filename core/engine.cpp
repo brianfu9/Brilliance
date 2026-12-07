@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <ctime>
 #include <cstdlib>
 #include <climits>
 #include <cmath>
@@ -3625,6 +3626,10 @@ void Engine::prefix_file_save() {
 /* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Saves what is already
  * in the host tier under the scheduler's lock without touching the step loop's device copy pump. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
+    if (!cfg_.prefix_cache_file.empty()) {
+        if (why) *why = "kvsnap owns the prefix cache file";
+        return RAD_E_UNSUPPORTED;
+    }
     const std::string target = path.empty() ? cfg_.prefix_cache_save : path;
     if (target.empty()) {
         if (why) *why = "no path given and --prefix-cache-save is not configured";
@@ -3666,6 +3671,167 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         out->bytes     = st.bytes;
     }
     return RAD_OK;
+}
+
+/* (local) Save-on-unload / load-on-bringup KV prefix cache persistence (core/mem/kvsnap.h).
+ * Renamed from load_prefix_cache so no overload hides upstream's public save_prefix_cache. */
+void Engine::kvsnap_load_file() {
+    if (cfg_.prefix_cache_file.empty() || ranks_.empty()) return;
+    Rank& lead = *ranks_[0];
+    if (!lead.prefix.enabled() || !lead.tiers.host_on() || kvsnap_meta_.entry_bytes <= 0) return;
+
+    RAD_INFO("kv snap: persistence enabled at %s (stores unencrypted KV/token data on local disk; "
+             "written only on clean unload/shutdown)", cfg_.prefix_cache_file.c_str());
+    /* v0.4.0: checkpoint slots live behind CheckpointStore. In memory mode its inner HostArena is
+     * the pointer kvsnap took in v0.3.3; in disk mode mem_arena() is null, so no checkpoints are
+     * read (design option A). Hold the scheduler lock while mutating the cache. */
+    const auto lk = sched_.hold();
+    HostArena* ck = ck_store_.enabled() ? ck_store_.mem_arena() : nullptr;
+    KvSnapResult res{};
+    const int rc = kvsnap_load(cfg_.prefix_cache_file, kvsnap_meta_, &lead.prefix, &lead.tiers,
+                               ck, &res, &snap_state_);
+    if (rc != RAD_OK && snap_state_.source_version == 0) snap_state_ = {};   /* (local) the next save is a full save */
+    /* (local) The write tally the file carried; a missing, old-version, or unreadable file
+     * starts it at 0. */
+    snap_written_total_.store(rc == RAD_OK ? res.written_total : 0, std::memory_order_relaxed);
+    if (rc == RAD_OK && res.written_total > 0) snap_tally_since_ = "first run";
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_INFO("kv snap: no existing snapshot at %s; starting cold",
+                 cfg_.prefix_cache_file.c_str());
+    } else if (rc == RAD_OK) {
+        /* (local) the format, generation, and the read spans after merging */
+        const std::string fmt_s = "v" + std::to_string(res.version) + " gen " +
+                                  std::to_string((unsigned long long)res.gen) + ", " +
+                                  std::to_string((long long)res.spans) + " spans";
+        RAD_INFO("kv snap: restored %lld block(s) (%lld tokens), %lld checkpoint(s), %lld "
+                 "session(s) (%s) from %s (%s) in %.2f s (skipped %lld expired, %lld capacity)",
+                 (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),
+                 (long long)res.ckpts, (long long)res.sessions,
+                 humanb(res.bytes).c_str(), cfg_.prefix_cache_file.c_str(), fmt_s.c_str(),
+                 res.seconds, (long long)res.skipped_expired, (long long)res.skipped_capacity);
+        snap_restored_  = true;
+        snap_blocks_    = lead.prefix.size();
+        snap_sessions_  = lead.prefix.sessions_tracked();
+    }
+}
+
+/* Renamed from save_prefix_cache so no overload hides upstream's public save_prefix_cache. */
+void Engine::kvsnap_save_file() {
+    if (cfg_.prefix_cache_file.empty() || ranks_.empty() ||
+        parked_.load(std::memory_order_acquire))
+        return;
+    Rank& lead = *ranks_[0];
+    if (!lead.prefix.enabled() || !lead.tiers.host_on() || kvsnap_meta_.entry_bytes <= 0) return;
+
+    /* (local) Nothing to write: the file on disk is what this engine restored, no request has been
+     * admitted since, and the cache has the size and sessions it had then. scheduler.metrics() takes
+     * the scheduler's lock, so read it before sched_.hold(). */
+    const int64_t admitted = sched_.metrics().admitted;
+    (void)rad_dev_set(lead.device);
+    const auto lk = sched_.hold();
+    if (snap_restored_ && lead.prefix.size() == snap_blocks_ &&
+        lead.prefix.sessions_tracked() == snap_sessions_ && admitted == 0) {
+        RAD_INFO("kv snap: no request since the restore; kept %s as it is", cfg_.prefix_cache_file.c_str());
+        return;
+    }
+    RAD_INFO("kv snap: saving (restored=%d, blocks %lld now / %lld at restore, sessions %lld / %lld, "
+             "%lld request(s) admitted)", (int)snap_restored_, (long long)lead.prefix.size(),
+             (long long)snap_blocks_, (long long)lead.prefix.sessions_tracked(),
+             (long long)snap_sessions_, (long long)admitted);
+
+    const std::string sl_name = "model." + cfg_.served_model_name;
+    stoplog::Step st(sl_name + ".kv_cache_save", stoplog::bound::kCacheSave);
+
+    /* Flush any dirty VRAM-only entries into pinned HostArena while GPU streams are still live. */
+    if (pump_ && lead.tierx.enabled()) {
+        const uint64_t flush_start = rad_mono_ns();
+        for (int pass = 0; pass < 16; ++pass) {
+            if (lead.tiers.starved()) {
+                std::vector<TierJob> drops;
+                lead.tiers.plan(pump_->slow_budget, &drops);
+                if (!drops.empty()) {
+                    const std::vector<char> ok(drops.size(), 1);
+                    lead.tierx.report_pass(drops, ok, rad_mono_ns());
+                }
+            }
+            const bool progressed = flush_copies();
+            if (!lead.tiers.writeback_waiting() && pump_->copy.empty()) break;
+            if (!progressed && !lead.tiers.starved()) break;
+            if (rad_mono_ns() - flush_start > 10ull * 1000000000ull) break;
+        }
+    }
+
+    if (cfg_.prefix_cache_ttl > 0)
+        (void)lead.prefix.expire(rad_mono_ns(), (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+
+    kvsnap_meta_.ttl_s = cfg_.prefix_cache_ttl;
+    kvsnap_meta_.ckpt_tips   = cfg_.prefix_cache_file_tips;          /* (local) */
+    kvsnap_meta_.compact_pct = cfg_.prefix_cache_file_compact_pct;   /* (local) */
+    HostArena* ck = ck_store_.enabled() ? ck_store_.mem_arena() : nullptr;
+    KvSnapResult res{};
+    const uint64_t prev_gen = snap_state_.gen;
+    /* (local) A failure since the restore reset snap_state_, the tally with it. */
+    snap_state_.written_total = (uint64_t)snap_written_total_.load(std::memory_order_relaxed);
+    const int rc = kvsnap_save(cfg_.prefix_cache_file, kvsnap_meta_, lead.prefix, lead.tiers,
+                               ck, &res, &snap_state_);
+    if (rc == RAD_OK) {
+        /* (local) The slots this save wrote now match the generation on disk. */
+        lead.tiers.mark_snap_synced(snap_state_.synced_entries);
+        lead.prefix.mark_ckpt_synced(snap_state_.synced_ckpts);
+        /* (local) The write tally: this save's bytes onto the running total. */
+        snap_written_total_.store((int64_t)snap_state_.written_total, std::memory_order_relaxed);
+        snap_saves_.fetch_add(1, std::memory_order_relaxed);
+        if (snap_tally_since_.empty()) {
+            const std::time_t tt = std::time(nullptr);
+            std::tm tm{};
+#if defined(_WIN32)
+            localtime_s(&tm, &tt);
+#else
+            localtime_r(&tt, &tm);
+#endif
+            char d[32];
+            std::snprintf(d, sizeof d, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1,
+                          tm.tm_mday);
+            snap_tally_since_ = d;
+        }
+        const std::string tally = humanb(snap_written_total_.load(std::memory_order_relaxed)) +
+                                  " since " + snap_tally_since_;
+        /* (local) What --prefix-cache-file-checkpoints tips left out of this save. */
+        if (kvsnap_meta_.ckpt_tips && (res.ckpts_dropped > 0 || res.ckpts_orphan > 0))
+            RAD_INFO("kv snap: checkpoints: kept %lld chain tip(s), left out %lld below a tip "
+                     "(%s), kept %lld on no saved chain",
+                     (long long)(res.ckpts - res.ckpts_orphan), (long long)res.ckpts_dropped,
+                     humanb(res.ckpts_dropped * kvsnap_meta_.ckpt_bytes).c_str(),
+                     (long long)res.ckpts_orphan);
+        if (res.entries == 0 && res.ckpts == 0)
+            RAD_INFO("kv snap: cache empty on unload; cleared %s", cfg_.prefix_cache_file.c_str());
+        else if (!res.full_reason.empty())
+            RAD_INFO("kv snap: full save (reason: %s) gen %llu: saved %lld block(s) (%lld tokens), "
+                     "%lld checkpoint(s), %lld session(s), wrote %s to %s in %.2f s, total "
+                     "written %s",
+                     res.full_reason.c_str(), (unsigned long long)res.gen,
+                     (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),
+                     (long long)res.ckpts, (long long)res.sessions,
+                     humanb(res.bytes_written).c_str(), cfg_.prefix_cache_file.c_str(),
+                     res.seconds, tally.c_str());
+        else
+            RAD_INFO("kv snap: delta save gen %llu -> %llu: wrote %lld new block(s), %lld new "
+                     "checkpoint(s) (%s payload + %s index, %s written), reused %lld / %lld "
+                     "block(s), %lld / %lld checkpoint(s), file %s (live %s) in %.2f s, total "
+                     "written %s",
+                     (unsigned long long)prev_gen, (unsigned long long)res.gen,
+                     (long long)res.entries_new, (long long)res.ckpts_new,
+                     humanb(res.payload_bytes).c_str(), humanb(res.index_bytes).c_str(),
+                     humanb(res.bytes_written).c_str(),
+                     (long long)res.entries_reused, (long long)res.entries,
+                     (long long)res.ckpts_reused, (long long)res.ckpts,
+                     humanb(res.file_bytes).c_str(), humanb(res.live_bytes).c_str(), res.seconds,
+                     tally.c_str());
+    } else {
+        snap_state_ = {};   /* (local) a later save is a full save */
+        RAD_WARN("kv snap: save to %s failed (%s)",
+                 cfg_.prefix_cache_file.c_str(), rad_strerror(rc));
+    }
 }
 
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
@@ -4486,7 +4652,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     /* Before the step loop, so no request is admitted against a half-loaded cache. */
     const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
-    if (serving) prefix_file_load();
+    if (serving) {
+        if (!cfg_.prefix_cache_file.empty()) kvsnap_load_file();
+        else prefix_file_load();
+    }
 
     /* The ranks of this process and the step loop (a PPC leader holds one rank). */
     barrier_ = std::make_unique<RankBarrier>((int)ranks_.size() + 1);
@@ -4573,12 +4742,23 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     xstats_close();
     if (rtrace_) rtrace_->close();
+    /* (local) Checkpoint restores this run (SchedMetrics::ckpt_restores); the step loop is
+     * stopped, so the metrics are final. */
+    if (cfg_.prefix_cache && ever_served_) {
+        const SchedMetrics m = sched_.metrics();
+        RAD_INFO("prefix cache: %lld checkpoint restore(s), %lld non-tip",
+                 (long long)m.ckpt_restores, (long long)m.ckpt_restores_non_tip);
+    }
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
     /* Only a clean stop: after an error the device or the cache may be in any state. */
     if (serving && ls >= 0 && s >= 0) {
         drain_p2p_snaps();
-        prefix_file_save();
+        if (!cfg_.prefix_cache_file.empty()) {
+            if (ever_served_) kvsnap_save_file();
+        } else {
+            prefix_file_save();
+        }
     }
     return ls < 0 ? ls : s;
 }
@@ -6491,6 +6671,11 @@ int Engine::run_server() {
         }
         return rc;
     };
+    if (!cfg_.prefix_cache_file.empty())
+        d.kvsnap_tally = [this](int64_t* written, int64_t* saves) {
+            *written = snap_written_total_.load(std::memory_order_relaxed);
+            *saves   = snap_saves_.load(std::memory_order_relaxed);
+        };
     /* The control vector, when one was found. The admin endpoint flips the
      * default through this; nothing rebuilds a graph, so a toggle takes effect on the next request
      * and leaves the running ones alone. */
@@ -7483,6 +7668,7 @@ int Engine::run_server() {
      * while the engine is serving. */
     if (cvec_slots_) serving_.store(true, std::memory_order_release);
     front_->attach(cfg_.served_model_name, front_aliases_, &srv);
+    ever_served_ = true;
     serving_.store(true, std::memory_order_release);
     RAD_INFO("model %s: ready", cfg_.served_model_name.c_str());
     while (!front_->stopping() && !stop_requested_.load(std::memory_order_acquire)) {

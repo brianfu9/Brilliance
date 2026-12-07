@@ -132,6 +132,12 @@ struct CacheHit {
      * enough: the next could be the same conversation going on. A snapshot there serves every
      * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
     int32_t branch_at       = 0;
+    /* (local) The snapshot handed out (checkpoint_slot >= 0) is NOT the deepest of its session
+     * chain: at lookup time, before the lookup's take_over moves it, the session that owns it
+     * (Ckpt::session) holds another valid (committed) snapshot at a strictly greater position. An
+     * uncommitted reservation does not count, since no lookup could resume from it. False when no
+     * snapshot was handed out. Observability only (Scheduler: SchedMetrics::ckpt_restores_non_tip). */
+    bool    ckpt_non_tip    = false;
 };
 
 /* Ends a hit early on purpose: at or below `tokens`, on a block and (with recurrent state) on the
@@ -574,6 +580,34 @@ public:
      * sessions holding a live snapshot, not every request served. */
     int64_t sessions_tracked() const { return (int64_t)ck_by_session_.size(); }
 
+    /* ---------------- snapshot persistence (local, core/mem/kvsnap.h) ---------------- */
+    struct SnapEntry {
+        BlockHash            key;
+        std::vector<int32_t> tokens;
+        uint8_t              n_children = 0;
+        uint64_t             used_ns = 0;
+    };
+    struct SnapCkpt {
+        BlockHash prefix;
+        uint64_t  session = 0;
+        int64_t   pos = 0;
+        int32_t   slot = -1;
+        uint64_t  used = 0, made = 0, resumed = 0;
+        uint64_t  used_ns = 0;
+        bool      snap_synced = false;   /* (local) Ckpt::snap_synced */
+    };
+    void export_snap(std::vector<SnapEntry>* entries, std::vector<SnapCkpt>* ckpts) const;
+    int  import_host_entry(const BlockHash& key, std::vector<int32_t> tokens,
+                           uint8_t n_children, uint64_t used_ns);
+    int  import_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                           int32_t slot, uint64_t used, uint64_t made, uint64_t resumed,
+                           uint64_t used_ns);
+    /* (local) A save wrote these checkpoints' slots into the generation it committed
+     * (KvSnapState::synced_ckpts), only while the prefix still holds the slot the save read. */
+    void mark_ckpt_synced(const std::vector<std::pair<BlockHash, int32_t>>& written);
+    /* (local) Mark dead-tail cleanup pending after a snapshot restore (mirrors prefix_file.cpp). */
+    void note_dead() { dead_pending_ = true; }
+
     struct Stats {
         int64_t lookups = 0, block_hits = 0, block_misses = 0;
         int64_t ckpt_hits = 0, ckpt_misses = 0;
@@ -633,6 +667,10 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* (local) The slot holds exactly the snapshot generation's bytes for this prefix
+         * (KvSnapState). Set by import_checkpoint and mark_ckpt_synced; cleared when
+         * reserve_checkpoint hands the slot out again as a save target. */
+        bool      snap_synced = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -673,6 +711,9 @@ private:
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a
      * monotonic stamp. */
     bool is_tip(const Ckpt& c) const;
+    /* (local) CacheHit::ckpt_non_tip's rule: another valid snapshot of `c`'s session lies deeper.
+     * Walks the session's index entry, so lookup calls it only when it hands out a snapshot. */
+    bool below_valid_tip(const Ckpt& c) const;
     /* The deepest valid snapshot on the chain `hs` at or below `limit` tokens; end() if none.
      * Checkpoints sit on any block boundary (the interval or a prompt's tail), so this probes the
      * distinct snapshot positions deepest-first (ck_positions_) rather than either every snapshot

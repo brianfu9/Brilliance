@@ -307,10 +307,37 @@ public:
     void note_restore(int64_t ns) { std::lock_guard lk(mu_); ++stats_.restores; stats_.restore_ns += ns; }
     void note_flush(int64_t ns)   { std::lock_guard lk(mu_); ++stats_.flushes;  stats_.flush_ns += ns; }
     /* A copy taken under the lock; HTTP threads read it while the engine moves records. */
-    Stats        stats() const;
-    HostArena&   arena() { return arena_; }
+    Stats            stats() const;
+    HostArena&       arena() { return arena_; }
+    const HostArena& arena() const { return arena_; }
     /* Bytes per slot; under tensor parallelism one slot holds every rank's shard. */
-    int64_t      entry_bytes() const { return cfg_.entry_bytes; }
+    int64_t          entry_bytes() const { return cfg_.entry_bytes; }
+
+    /* ---------------- snapshot persistence (local, core/mem/kvsnap.h) ---------------- */
+    struct SnapHostRec {
+        BlockHash key;
+        int32_t   host_slot = -1;
+        int64_t   depth = 0;
+        uint64_t  used_ns = 0;
+        bool      snap_synced = false;   /* (local) Rec::snap_synced */
+    };
+    struct SnapSession {
+        uint64_t               id = 0;
+        int64_t                n_tokens = 0;
+        uint64_t               first_seen_ns = 0;
+        uint64_t               last_used_ns = 0;
+        int32_t                last_lora_slot = -1;
+        std::string            label;
+        std::vector<BlockHash> chain;
+    };
+    void export_snap(std::vector<SnapHostRec>* host_recs, std::vector<SnapSession>* sessions) const;
+    int  import_host_rec(const BlockHash& key, int32_t host_slot, int64_t depth, uint64_t used_ns);
+    void import_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
+                        uint64_t first_seen_ns, uint64_t last_used_ns, const std::string& label);
+    /* (local) A save wrote these records' host slots into the snapshot generation it committed
+     * (KvSnapState::synced_entries). The bit is set only while the key still holds the slot the
+     * save read. The single save runs at engine stop; kept for later callers. */
+    void mark_snap_synced(const std::vector<std::pair<BlockHash, int32_t>>& written);
 
 private:
     /* save() and load() (prefix_file.cpp) read and rebuild the records and rows directly. */
@@ -342,6 +369,10 @@ private:
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
+        /* (local) The host slot holds exactly the bytes the snapshot generation on disk has for
+         * this key (KvSnapState). Set by import_host_rec and mark_snap_synced; cleared whenever
+         * host_slot is freed or assigned a new slot. */
+        bool     snap_synced = false;
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
         uint64_t reborn_ns = 0;

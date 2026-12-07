@@ -8097,6 +8097,17 @@ TEST(admin_prefix_cache_save) {
         const HttpResponse r = f.srv->router().dispatch(q);
         CHECK_EQ(r.status, 403);
     }
+
+    /* When kvsnap (--prefix-cache-file) owns the prefix cache file, save returns 501. */
+    {
+        next_rc = RAD_E_UNSUPPORTED;
+        next_why = "kvsnap owns the prefix cache file";
+        const HttpResponse r = f.post("/admin/prefix-cache/save",
+                                      R"({"path":"/tmp/on-demand.pcs"})");
+        CHECK_EQ(r.status, 501);
+        CHECK(r.body.find("kvsnap owns the prefix cache file") != std::string::npos);
+        next_rc = RAD_OK;
+    }
 }
 
 RAD_TEST_MAIN()

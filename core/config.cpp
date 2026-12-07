@@ -940,6 +940,27 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_str("--prefix-cache-file", "PATH",
+                "(local) save the live host KV blocks and the linear-state\n"
+                "                                    checkpoints to PATH on a clean unload or shutdown and\n"
+                "                                    restore them on the next load; the file is kept (delta\n"
+                "                                    writes), not deleted. kvsnap owns the file and refuses\n"
+                "                                    to start together with --prefix-cache-save",
+                &Config::prefix_cache_file, "off"),
+        opt_bool("--prefix-cache-file-checkpoints", "MODE",
+                "all or tips: which checkpoints --prefix-cache-file keeps: all\n"
+                "                                    valid ones (default), or tips: the deepest on each saved\n"
+                "                                    session chain. Fewer bytes per save; a restored turn that\n"
+                "                                    branches below a tip re-prefills from the next lower point\n"
+                "                                    (local)",
+                &Config::prefix_cache_file_tips, "tips", "all", "all or tips"),
+        opt_int("--prefix-cache-file-compact", "PCT",
+                "rewrite the whole --prefix-cache-file once a delta save would\n"
+                "                                    make it larger than PCT percent of its live bytes (default\n"
+                "                                    150, 110..1000). Higher: fewer full rewrites, more dead\n"
+                "                                    space on the drive (local)",
+                &Config::prefix_cache_file_compact_pct, 110, 1000,
+                [](const Config& c) { return num_s(c.prefix_cache_file_compact_pct) + " %"; }),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"
@@ -1945,6 +1966,12 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+
+    if (!c->prefix_cache_file.empty() && !c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-file (kvsnap) and --prefix-cache-save write the same cache two "
+                "ways; give one");
         return RAD_E_INVAL;
     }
 

@@ -731,10 +731,12 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-save", { "/c.pcs" } },
+        { "--prefix-cache-file", { "qwen27b.kvsnap" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
+        { "--prefix-cache-file-checkpoints", { "tips" } }, { "--prefix-cache-file-compact", { "200" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
@@ -2146,7 +2148,7 @@ TEST(usage_names_every_flag_it_documents) {
     for (const char* f : { "--model", "--host-pool-mib", "--kv-cache-dtype",
                            "--num-speculative-tokens", "--draft-window", "--draft-coupling", "--draft-verify",
                            "--checkpoint-policy",
-                           "--prefix-cache-mib", "--prefix-cache-ttl", "--tp-wire",
+                           "--prefix-cache-mib", "--prefix-cache-ttl", "--prefix-cache-file", "--tp-wire",
                            "--embedding-placement", "--ngram-placement",
                            "--kld-record", "--kld-ref", "--default-max-tokens", "--max-tokens-cap",
                            "--presence-penalty", "--dry-sequence-breakers",
@@ -2238,6 +2240,18 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(prefix_cache_file_and_save_are_mutually_exclusive) {
+    CHECK_EQ(parse_fresh({ "--prefix-cache-file", "/tmp/a.kvsnap",
+                           "--prefix-cache-save", "/tmp/b.pcs" }),
+             RAD_E_INVAL);
+    Config c1;
+    CHECK_EQ(parse({ "--prefix-cache-file", "/tmp/a.kvsnap" }, &c1), RAD_OK);
+    CHECK_EQ(c1.prefix_cache_file, std::string("/tmp/a.kvsnap"));
+    Config c2;
+    CHECK_EQ(parse({ "--prefix-cache-save", "/tmp/b.pcs" }, &c2), RAD_OK);
+    CHECK_EQ(c2.prefix_cache_save, std::string("/tmp/b.pcs"));
 }
 
 RAD_TEST_MAIN()

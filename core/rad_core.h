@@ -1347,6 +1347,17 @@ struct Config {
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
 
+    /* (local) Save-on-unload / load-on-bringup snapshot file for the host prefix cache and
+     * linear-state checkpoints. Empty is off. kvsnap owns this file; it refuses to start together
+     * with --prefix-cache-save (same cache, two writers). */
+    std::string prefix_cache_file;
+    /* (local) Which checkpoints the file keeps: false = every valid one, true = the deepest on
+     * each saved session chain only (--prefix-cache-file-checkpoints tips). */
+    bool    prefix_cache_file_tips = false;
+    /* (local) A delta save rewrites the whole file once it would exceed this percent of its live
+     * bytes (--prefix-cache-file-compact). Higher: fewer full rewrites, more dead space on disk. */
+    int64_t prefix_cache_file_compact_pct = 150;
+
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.
      *

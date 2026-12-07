@@ -401,7 +401,7 @@ int64_t host_available() {
     }
     return std::min(kb < 0 ? INT64_MAX : (int64_t)kb * 1024, cgroup_least_room());
 }
-constexpr int64_t kHostFloor = (int64_t)8 << 30;
+constexpr int64_t kHostFloor = (int64_t)4 << 30;   /* (local) 4 GiB cushion (upstream 8 GiB) */
 /* Host room a fill from the drive leaves for the next load's pools and staging. */
 constexpr int64_t kFillSlack = (int64_t)2 << 30;
 /* dev_page_promote's unit: the paging chunk. */
@@ -560,7 +560,10 @@ private:
     void   load_off();
     void   save_off();
     /* (local) Scheduler thread: turn one model off (unpin, unload, refuse) or on. "" or why not. */
-    std::string switch_off(Model& m);
+    std::string switch_off(Model& m, bool force = false);
+    /* (local) Why an admin route may not send `m` away: a background job runs, or it `preempts` and has
+     * a request open or queued. Empty: it may go. ?force=1 skips the check. */
+    std::string admin_refusal(const Model& m);
     void   switch_on(Model& m);
     bool   off_named(const std::string& name);
     std::string off_why(const std::string& name);
@@ -604,11 +607,14 @@ private:
     bool   in_quantum(const Model& m, const server::Front::Activity& a, uint64_t now) const;
     /* in_quantum, or swap-hold: `m` is busy and `waiter` has waited less than swap-hold. */
     bool   swap_held(const Model& m, const server::Front::Activity& a, const Model* waiter, uint64_t now) const;
-    bool   take_from(Model& victim, const std::map<int, int64_t>& want, const std::string& why);
+    bool   take_from(Model& victim, const std::map<int, int64_t>& want, const std::string& why, int64_t drain_ms);
+    /* (local) How long `victim`'s requests may finish when it leaves for `requester`: preempt-drain
+     * when the requester `preempts` and outranks it, else drain-timeout. */
+    int64_t drain_for(const Model* requester, const Model& victim) const;
     bool   unload(Model& m, int64_t drain_ms, const std::string& why);
     /* 1 when `want` left, 0 when less could leave (nothing more to page out), -1 when the model
      * should unload instead (a park would cost more than its reload) or the park failed. */
-    int    park(Model& m, const std::map<int, int64_t>& want, const std::string& why);
+    int    park(Model& m, const std::map<int, int64_t>& want, const std::string& why, int64_t drain_ms = -1);
     void   reclaim_flex(const Model& m, const std::map<int, int64_t>& need);
     /* Host room for `need` bytes: kept copies go, then parked copies already on disk. With `force`
      * (a load about to pin its pools), parked copies not yet on disk are written there at once,
@@ -924,7 +930,10 @@ std::string Fleet::off_why(const std::string& name) {
     return "model '" + name + "' is turned off (the dashboard's switch); turn it on to load it";
 }
 
-std::string Fleet::switch_off(Model& m) {
+std::string Fleet::switch_off(Model& m, bool force) {
+    /* (local) Refused before anything changes. */
+    if (!force)
+        if (std::string w = admin_refusal(m); !w.empty()) return w;
     m.off.store(true);
     m.entry.pin = false;
     m.held.store(false);
@@ -937,6 +946,16 @@ std::string Fleet::switch_off(Model& m) {
         m.op.store(kIdle);
     }
     front_.fail(m.entry.name, off_why(m.entry.name), 15000);
+    return "";
+}
+
+std::string Fleet::admin_refusal(const Model& m) {
+    if (!m.engine) return "";
+    if (m.engine->background_jobs() > 0) return "a background job is running; add ?force=1 to end it";
+    if (!m.entry.preempts) return "";
+    const server::Front::Activity a = front_.activity(m.entry.name);
+    if (a.leases > 0 || a.waiting > 0)
+        return "it preempts and has a request open or queued; add ?force=1 to end it";
     return "";
 }
 
@@ -1077,7 +1096,9 @@ std::vector<Resident> Fleet::residents(const Model* except) {
         r.charge = r.charges.empty() ? 0 : r.charges[0];
         r.parked = m.parked;
         r.priority = m.entry.priority;
-        r.pin = m.kept();   /* Brilliance: a held model stays as a pinned one does */
+        /* Brilliance: a held model stays as a pinned one does. (local) So does one with a background
+         * job: unloading throws away minutes of work, and no exclusive partner may force it out. */
+        r.pin = m.kept() || m.engine->background_jobs() > 0;
         r.busy = a.leases > 0 || a.waiting > 0;
         r.keep = swap_held(m, a, except, now);
         r.idle_s = a.last_used_ns && now > a.last_used_ns ? (double)(now - a.last_used_ns) * 1e-9 : 0;
@@ -1092,27 +1113,7 @@ std::vector<Resident> Fleet::residents(const Model* except) {
             if (std::find(g.members.begin(), g.members.end(), models_[v[i].id]->entry.name) !=
                 g.members.end())
                 at.push_back(i);
-        if (at.size() < 2) continue;
-        Resident u = v[at[0]];
-        u.members.clear();
-        u.charges.clear();
-        u.cards.clear();
-        std::map<int, int64_t> per;
-        for (size_t i : at) {
-            const Resident& r = v[i];
-            const std::vector<size_t> ids = unit_ids(r);
-            u.members.insert(u.members.end(), ids.begin(), ids.end());
-            for (int c : r.cards) per[c] += r.gives(c);
-            u.priority = std::max(u.priority, r.priority);
-            u.pin = u.pin || r.pin;
-            u.busy = u.busy || r.busy;
-            u.parked = u.parked && r.parked;
-            u.idle_s = std::min(u.idle_s, r.idle_s);
-            if (i != at[0]) u.restore_s += r.restore_s;
-        }
-        for (auto& [c, b] : per) { u.cards.push_back(c); u.charges.push_back(b); }
-        for (size_t k = at.size(); k-- > 0;) v.erase(v.begin() + (long)at[k]);
-        v.push_back(u);
+        merge_together(&v, at);   /* fleet/policy.h */
     }
     return v;
 }
@@ -1193,7 +1194,7 @@ bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std
         RoomPlan plan;
         std::string w;
         if (!plan_room(open, res, tp, guess, m.entry.priority, forced, m.last_cards, nullptr,
-                       &plan, &w))
+                       &plan, &w, nullptr, m.entry.preempts))
             continue;
         int hits = 0;
         for (int c : plan.cards)
@@ -1548,7 +1549,7 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
         RoomPlan plan;
         std::string w;
         if (!plan_room(rooms(), res, (int)cards.size(), worst, m.entry.priority, forced, {}, &cards,
-                       &plan, &w, &need)) {
+                       &plan, &w, &need, m.entry.preempts)) {
             std::string staying;
             for (const Resident& r : res)
                 if (r.pin || r.keep || r.priority > m.entry.priority) {
@@ -1574,7 +1575,7 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
                     if (!victim.engine || victim.parked || !touches(victim.cards, need)) continue;
                     int expect = kIdle;
                     if (!victim.op.compare_exchange_strong(expect, kEvict)) continue;
-                    (void)take_from(victim, {}, "making room for " + m.entry.name);
+                    (void)take_from(victim, {}, "making room for " + m.entry.name, drain_for(&m, victim));
                     victim.op.store(kIdle);
                 }
             emptying = true;
@@ -1606,7 +1607,7 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
                     }
                 }
             }
-            moved = take_from(victim, want, why_evict) || moved;
+            moved = take_from(victim, want, why_evict, drain_for(&m, victim)) || moved;
             victim.op.store(kIdle);
         }
         forced.clear();
@@ -1669,13 +1670,26 @@ bool Fleet::in_quantum(const Model& m, const server::Front::Activity& a, uint64_
 }
 
 bool Fleet::swap_held(const Model& m, const server::Front::Activity& a, const Model* waiter, uint64_t now) const {
-    if (in_quantum(m, a, now)) return true;
-    if (fc_.swap_hold_ms <= 0 || !waiter || m.parked || !m.resident || !m.engine || m.kept()) return false;   /* Brilliance: kept(), a held model as a pinned one */
-    if (a.leases <= 0 && a.waiting <= 0) return false;
-    /* `since == 0` occurs during card selection (choose_cards) before a load wait begins;
-     * `since > now` handles a clock started after `now` was captured. */
-    const uint64_t since = waiter->wait_since_ns.load(std::memory_order_relaxed);
-    return since == 0 || since > now || (now - since) / 1000000ull < (uint64_t)fc_.swap_hold_ms;
+    /* (local) The rules live in swap_hold_decision (fleet/policy.h), so the tests reach them. */
+    HoldInput h;
+    h.eligible = !m.parked && m.resident && m.engine && !m.kept();
+    if (!h.eligible) return false;
+    h.background = m.engine->background_jobs() > 0;
+    h.busy = a.leases > 0 || a.waiting > 0;
+    h.quantum = in_quantum(m, a, now);
+    h.victim_preempts = m.entry.preempts;
+    h.victim_priority = m.entry.priority;
+    h.has_waiter = waiter != nullptr;
+    if (waiter) {
+        h.waiter_preempts = waiter->entry.preempts;
+        h.waiter_priority = waiter->entry.priority;
+        h.wait_since_ns = waiter->wait_since_ns.load(std::memory_order_relaxed);
+    }
+    h.swap_hold_ms = fc_.swap_hold_ms;
+    h.idle_grace_ms = fc_.idle_grace_ms;
+    h.now_ns = now;
+    h.last_used_ns = a.last_used_ns;
+    return swap_hold_decision(h);
 }
 
 int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
@@ -1761,17 +1775,25 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
 }
 
 /* `victim` gives `want` (empty: all of it) by parking that much where it can, else by unloading. */
-bool Fleet::take_from(Model& victim, const std::map<int, int64_t>& want, const std::string& why) {
-    const int r = victim.entry.park.ram != ParkSpec::Ram::Never ? park(victim, want, why) : -1;
+bool Fleet::take_from(Model& victim, const std::map<int, int64_t>& want, const std::string& why, int64_t drain_ms) {
+    const int r = victim.entry.park.ram != ParkSpec::Ram::Never ? park(victim, want, why, drain_ms) : -1;
     if (r > 0) return true;
     /* Short: what is left of it on the card is not pageable; make_room unloads a parked model
      * only as the last resort, so it keeps its copy. */
     if (r == 0) return false;
-    return unload(victim, fc_.drain_timeout_ms, why);
+    return unload(victim, drain_ms, why);
 }
 
-int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string& why) {
+int64_t Fleet::drain_for(const Model* requester, const Model& victim) const {
+    if (requester && requester->entry.preempts && victim.entry.priority < requester->entry.priority &&
+        fc_.preempt_drain_ms > 0)
+        return fc_.preempt_drain_ms;
+    return fc_.drain_timeout_ms;
+}
+
+int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string& why, int64_t drain_ms) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
+    if (drain_ms < 0) drain_ms = fc_.drain_timeout_ms;   /* (local) */
     if (!m.engine) return -1;
     join_spill(m);
     int64_t dev_b = 0, host_b = 0;
@@ -1822,7 +1844,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     req.dir = fc_.disk_tier;
     PageResult got;
     std::string w;
-    if (const int rc = m.engine->park(fc_.drain_timeout_ms, req, &got, &w); rc < 0) {
+    if (const int rc = m.engine->park(drain_ms, req, &got, &w); rc < 0) {
         RAD_WARN("model %s: could not park (%s)", m.entry.name.c_str(), w.c_str());
         return -1;
     }
@@ -2255,7 +2277,7 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
             int expect = kIdle;
             if (!m->op.compare_exchange_strong(expect, kUnload)) continue;
             join_spill(*m);
-            unload(*m, at_work ? fc_.drain_timeout_ms : 0, "a load needs the host memory it pins");
+            unload(*m, at_work ? drain_for(keep, *m) : 0, "a load needs the host memory it pins");
             m->op.store(kIdle);
             if (fits()) return true;
         }
@@ -2624,6 +2646,8 @@ void Fleet::load_op(Model& m) {
             int64_t free_host = 0;
             const bool warm = m.warm.load();
             const int64_t host_tries = warm ? 1 : std::max<int64_t>(fc_.load_timeout_ms / 200, 1);
+            std::optional<Raised> host_wait_flag;
+            bool said_host = false;
             for (int64_t i = 0; i < host_tries; ++i) {
                 /* A load in flight counts twice, so beside one parked models go only once that
                  * has had time to pass. With none in flight the figure is exact and they go at
@@ -2635,6 +2659,13 @@ void Fleet::load_op(Model& m) {
                 if (free_host >= pools || g_stop.load() || warm) break;
                 /* Every other model is unloaded: the host has no more to give. */
                 if (exact && i >= 10 && alone_on_host(m)) break;
+                if (!said_host) {
+                    host_wait_flag.emplace(m.waiting_host);
+                    RAD_INFO("model %s: waiting for %s of host memory to pin (%s available, %s of it kept free)",
+                             name.c_str(), humanb(pools).c_str(), humanb(host_available()).c_str(),
+                             humanb(kHostFloor).c_str());
+                    said_host = true;
+                }
                 room.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 room.lock();
@@ -3700,8 +3731,13 @@ void Fleet::add_routes() {
         }
         if (action == "unload" || action == "park") {
             const bool unl = action == "unload";
-            const auto r = run_cmd([this, name, unl] {
+            const bool force = q.query.count("force") && q.query.at("force") == "1";
+            const auto r = run_cmd([this, name, unl, force] {
                 Model* m = find(name);
+                /* (local) A background job, or a `preempts` model at work, stays unless forced; refused
+                 * before the hold below is cleared. */
+                if (m && !force)
+                    if (std::string w = admin_refusal(*m); !w.empty()) return w;
                 if (m) m->held.store(false);   /* Brilliance: Stop ends a hold even before the load lands */
                 if (!m || !m->engine) return std::string(unl ? "" : "not loaded");
                 if (m->entry.pin) return std::string("pinned");
@@ -3731,13 +3767,17 @@ void Fleet::add_routes() {
          * request gets 503 naming the switch) until on; it unpins it, and it outlives a restart. */
         if (action == "off" || action == "on") {
             const bool turn_off = action == "off";
-            const auto r = run_cmd([this, name, turn_off] {
+            const bool force = q.query.count("force") && q.query.at("force") == "1";
+            const auto r = run_cmd([this, name, turn_off, force] {
                 Model* m = find(name);
                 if (!m) return std::string("?");
                 std::string res;
                 if (turn_off) {
+                    /* (local) Refused before anything changes (switch_off checks again). */
+                    if (!force)
+                        if (std::string w = admin_refusal(*m); !w.empty()) return w;
                     m->paused.store(false);        /* off by hand: a resume leaves it off */
-                    res = switch_off(*m);
+                    res = switch_off(*m, force);
                 } else {
                     switch_on(*m);
                 }
@@ -3800,7 +3840,17 @@ void Fleet::add_routes() {
             if (!(mins > 0) || mins > 7 * 24 * 60) return bad(q, 400, "minutes: a number from 0 to 10080");
             until = (int64_t)std::time(nullptr) + (int64_t)std::llround(mins * 60);
         }
-        const auto r = run_cmd([this, until] {
+        const bool force = q.query.count("force") && q.query.at("force") == "1";
+        const auto r = run_cmd([this, until, force] {
+            /* (local) A model that may not go (admin_refusal) refuses the whole pause, before any
+             * state changes; ?force=1 pauses it all the same. */
+            if (!force) {
+                std::string no;
+                for (auto& m : models_)
+                    if (!m->off.load())
+                        if (std::string w = admin_refusal(*m); !w.empty()) no += m->entry.name + ": " + w + "; ";
+                if (!no.empty()) return "refused: " + no;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 paused_ = true;
@@ -3810,13 +3860,14 @@ void Fleet::add_routes() {
             for (auto& m : models_)
                 if (!m->off.load()) {
                     m->paused.store(true);
-                    const std::string e = switch_off(*m);
+                    const std::string e = switch_off(*m, force);
                     if (!e.empty()) res += m->entry.name + ": " + e + "; ";
                 }
             save_off();
             RAD_INFO("paused %s", until ? ("until " + std::to_string(until)).c_str() : "until resumed");
             return res;
         }, fc_.drain_timeout_ms + 180000);
+        if (r.first && r.second.rfind("refused: ", 0) == 0) return bad(q, 409, "pause " + r.second);
         json j = { { "paused", true }, { "until", until ? json(until) : json(nullptr) } };
         if (!r.first) return server::HttpResponse::json_body(202, j.dump());
         if (!r.second.empty()) j["errors"] = r.second;
@@ -3853,11 +3904,14 @@ void Fleet::add_routes() {
         }
         return std::string();
     };
-    auto unload_one = [this, run_cmd](const std::string& name) -> std::pair<int, std::string> {
-        const auto r = run_cmd([this, name] {
+    auto unload_one = [this, run_cmd](const std::string& name, bool force) -> std::pair<int, std::string> {
+        const auto r = run_cmd([this, name, force] {
             Model* m = find(name);
             if (!m || !m->engine) return std::string();
             if (m->entry.pin) return std::string("pinned");
+            /* (local) A background job, or a `preempts` model at work, stays unless ?force=1. */
+            if (!force)
+                if (std::string w = admin_refusal(*m); !w.empty()) return w;
             for (int i = 0; i < 6000 && m->op.load() != kIdle; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             int expect = kIdle;
@@ -3888,11 +3942,12 @@ void Fleet::add_routes() {
     });
     auto unload_all = [this, guard, ok, unload_one](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        const bool force = q.query.count("force") && q.query.at("force") == "1";
         json done = json::array();
         for (const std::string& n : front_.names()) {
             const server::Front::State st = front_.activity(n).state;
             if (st == server::Front::State::Cold || st == server::Front::State::Failed) continue;
-            const auto r = unload_one(n);
+            const auto r = unload_one(n, force);
             done.push_back({ { "model", n }, { "status", r.first }, { "state", r.second } });
         }
         return ok(json{ { "unloaded", done } });
@@ -3904,7 +3959,7 @@ void Fleet::add_routes() {
         if (auto g = guard(q)) return *g;
         const std::string name = canon(q.param("name"));
         if (name.empty()) return bad(q, 404, "no model '" + q.param("name") + "' is configured");
-        const auto r = unload_one(name);
+        const auto r = unload_one(name, q.query.count("force") && q.query.at("force") == "1");
         if (r.first == 409) return bad(q, 409, "model '" + name + "': " + r.second);
         return server::HttpResponse::json_body(r.first, json({ { "id", name }, { "state", r.second } }).dump());
     });

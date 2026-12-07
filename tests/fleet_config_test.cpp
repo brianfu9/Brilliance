@@ -230,6 +230,19 @@ TEST(a_model_loads_where_it_displaces_least) {
     res[0].pin = true;
     CHECK(!fleet::plan_room(cards, res, 2, 10 * G, 5, {}, {}, nullptr, &p, &why));
     res[0].pin = false;
+    /* (local) An exclusive partner is forced out for the load, unless it is held or pinned. */
+    {
+        std::vector<CardRoom> fc2 = { { 0, 2 * G } };
+        std::vector<Resident> fr = { { 0, { 0 }, 28 * G, 5, false, false, true, 0, 5 } };
+        CHECK(fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+        CHECK(p.victims == std::vector<size_t>({ 0 }));
+        fr[0].keep = true;
+        CHECK(!fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+        CHECK(why.find("swap-hold") != std::string::npos);
+        fr[0].keep = false;
+        fr[0].pin = true;
+        CHECK(!fleet::plan_room(fc2, fr, 1, 10 * G, 5, { 0 }, {}, nullptr, &p, &why));
+    }
     /* The idle one leaves before the busy one, then the cheaper one to bring back. */
     cards = { { 0, 0 } };
     res = { { 0, { 0 }, 10 * G, 0, false, false, true, 100, 5 },
@@ -292,6 +305,182 @@ TEST(a_model_loads_where_it_displaces_least) {
     }
 }
 
+/* (local) A `preempts` requester sends away a held (kept) exclusive partner of lower priority. A
+ * pinned partner, one of equal or higher priority, and a kept model it is not forced to take stay,
+ * and a requester without `preempts` waits as before (fix A). */
+TEST(a_preempting_model_takes_a_held_partner_of_lower_priority) {
+    using fleet::CardRoom;
+    using fleet::Resident;
+    const int64_t G = (int64_t)1 << 30;
+    fleet::RoomPlan p;
+    std::string why;
+    std::vector<CardRoom> cards = { { 0, 2 * G } };
+    /* qwen27b at priority 5, busy and kept (swap-hold); H3 at 15. */
+    std::vector<Resident> res = { { 0, { 0 }, 28 * G, 5, false, true, true, 0, 5 } };
+    CHECK(fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, true));
+    CHECK(p.victims == std::vector<size_t>({ 0 }));
+    /* Without `preempts`: refused, as before. */
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why));
+    CHECK(why.find("swap-hold") != std::string::npos);
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, false));
+    /* Equal or higher victim priority: refused. */
+    res[0].priority = 15;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, true));
+    res[0].priority = 20;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, true));
+    /* Pinned (or with a background job): refused at every priority. */
+    res[0].keep = false;
+    res[0].pin = true;
+    for (int pr : { -5, 5, 14, 15, 20 }) {
+        res[0].priority = pr;
+        CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, true));
+        CHECK(why.find("pinned") != std::string::npos);
+    }
+    /* A kept model that is not forced never leaves, `preempts` or not. */
+    res[0].pin = false;
+    res[0].keep = true;
+    res[0].priority = 5;
+    CHECK(!fleet::plan_room(cards, res, 1, 10 * G, 15, {}, {}, nullptr, &p, &why, nullptr, true));
+    /* An unheld forced partner leaves for a `preempts` requester as for any other. */
+    res[0].keep = false;
+    CHECK(fleet::plan_room(cards, res, 1, 10 * G, 15, { 0 }, {}, nullptr, &p, &why, nullptr, true));
+    CHECK(p.victims == std::vector<size_t>({ 0 }));
+}
+
+/* (local) A together group merges into one unit: one kept member keeps the unit, one pinned member
+ * pins it, and the unit gives back every member's bytes. */
+TEST(a_together_group_merges_into_one_unit) {
+    using fleet::Resident;
+    const int64_t G = (int64_t)1 << 30;
+    std::vector<Resident> v = { { 3, { 0 }, 4 * G, 1, false, false, false, 10, 2 },
+                                { 4, { 1 }, 6 * G, 0, false, false, false, 50, 5 },
+                                { 5, { 1 }, 2 * G, 7, false, true, true, 5, 3 } };
+    fleet::merge_together(&v, { 0, 2 });
+    CHECK_EQ(v.size(), 2u);
+    CHECK_EQ(v[0].id, 4u);
+    const Resident& u = v[1];
+    CHECK_EQ(u.id, 3u);
+    CHECK(u.members == std::vector<size_t>({ 3, 5 }));
+    CHECK(u.keep);
+    CHECK(!u.pin);
+    CHECK(u.busy);
+    CHECK_EQ(u.priority, 7);
+    CHECK(u.idle_s == 5);
+    CHECK(u.restore_s == 5);
+    CHECK(u.cards == std::vector<int>({ 0, 1 }));
+    CHECK_EQ(u.gives(0), 4 * G);
+    CHECK_EQ(u.gives(1), 2 * G);
+    /* No member kept: the unit is not. One pinned: the unit is. */
+    std::vector<Resident> w = { { 0, { 0 }, G, 0, false, false, false, 1, 1 },
+                                { 1, { 0 }, G, 0, true, false, false, 1, 1 } };
+    fleet::merge_together(&w, { 0, 1 });
+    CHECK_EQ(w.size(), 1u);
+    CHECK(!w[0].keep);
+    CHECK(w[0].pin);
+    CHECK_EQ(w[0].gives(0), 2 * G);
+}
+
+/* (local) The hold decision (Fleet::swap_held): a busy `preempts` model holds with no time bound
+ * against a waiter of its priority or lower; a `preempts` waiter of higher priority passes the
+ * quantum, swap-hold and idle-grace, but not a background job; an idle `preempts` model keeps its
+ * idle-grace whatever the wait; every pair without `preempts` keeps the old rules. */
+TEST(the_hold_decision_lets_a_preempting_model_through) {
+    const uint64_t S = 1000000000ull;
+    const uint64_t now = 100000 * S;
+    auto base = [&] {
+        fleet::HoldInput h;
+        h.eligible = true;
+        h.busy = true;
+        h.victim_priority = 5;
+        h.has_waiter = true;
+        h.waiter_priority = 5;
+        h.swap_hold_ms = 600000;    /* 10m */
+        h.idle_grace_ms = 45000;    /* 45s */
+        h.now_ns = now;
+        h.last_used_ns = now - 1 * S;
+        h.wait_since_ns = now - 10 * S;
+        return h;
+    };
+    /* Old rules, no `preempts`: swap-hold holds inside its bound, not past it. */
+    {
+        fleet::HoldInput h = base();
+        CHECK(fleet::swap_hold_decision(h));
+        h.wait_since_ns = now - 700 * S;
+        CHECK(!fleet::swap_hold_decision(h));
+        h.quantum = true;
+        CHECK(fleet::swap_hold_decision(h));
+        h.quantum = false;
+        h.background = true;
+        CHECK(fleet::swap_hold_decision(h));
+        /* Idle inside idle-grace and swap-hold; idle past idle-grace. */
+        h = base();
+        h.busy = false;
+        CHECK(fleet::swap_hold_decision(h));
+        h.last_used_ns = now - 60 * S;
+        CHECK(!fleet::swap_hold_decision(h));
+        h = base();
+        h.swap_hold_ms = 0;
+        CHECK(!fleet::swap_hold_decision(h));
+        h.eligible = false;
+        h.background = true;
+        CHECK(!fleet::swap_hold_decision(h));
+        /* Higher priority without `preempts`: the old rules, not a pass. */
+        h = base();
+        h.waiter_priority = 15;
+        CHECK(fleet::swap_hold_decision(h));
+    }
+    /* A busy `preempts` victim holds with no time bound against a waiter of equal or lower
+     * priority, swap-hold off or not. */
+    {
+        fleet::HoldInput h = base();
+        h.victim_preempts = true;
+        h.victim_priority = 15;
+        h.wait_since_ns = now - 3600 * S;
+        CHECK(fleet::swap_hold_decision(h));
+        h.swap_hold_ms = 0;
+        CHECK(fleet::swap_hold_decision(h));
+        h.waiter_priority = 15;
+        h.waiter_preempts = true;
+        CHECK(fleet::swap_hold_decision(h));   /* same-priority pair: neither sends the other away */
+        h.waiter_priority = 20;
+        CHECK(!fleet::swap_hold_decision(h));
+    }
+    /* A `preempts` waiter of higher priority passes the quantum, swap-hold and idle-grace. */
+    {
+        fleet::HoldInput h = base();
+        h.waiter_preempts = true;
+        h.waiter_priority = 15;
+        h.quantum = true;
+        CHECK(!fleet::swap_hold_decision(h));
+        h.busy = false;
+        h.quantum = false;
+        CHECK(!fleet::swap_hold_decision(h));
+        /* A background job still holds. */
+        h.background = true;
+        CHECK(fleet::swap_hold_decision(h));
+        /* Equal priority: the old rules. */
+        h = base();
+        h.waiter_preempts = true;
+        h.quantum = true;
+        CHECK(fleet::swap_hold_decision(h));
+        h.quantum = false;
+        CHECK(fleet::swap_hold_decision(h));
+        h.wait_since_ns = now - 700 * S;
+        CHECK(!fleet::swap_hold_decision(h));
+    }
+    /* An idle `preempts` victim keeps its idle-grace whatever the wait, then leaves. */
+    {
+        fleet::HoldInput h = base();
+        h.busy = false;
+        h.victim_preempts = true;
+        h.victim_priority = 15;
+        h.wait_since_ns = now - 3600 * S;
+        CHECK(fleet::swap_hold_decision(h));
+        h.last_used_ns = now - 46 * S;
+        CHECK(!fleet::swap_hold_decision(h));
+    }
+}
+
 /* The claim: need, raised by the flex floors, never above want. */
 TEST(a_claim_is_the_need_raised_by_the_flex_floor) {
     const int64_t M = (int64_t)1 << 20;
@@ -340,6 +529,14 @@ TEST(fleet_keys_on_a_model) {
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {restore: full}\n", &fc), RAD_OK);
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
+    /* (local) preempts: false unless the file sets it; a boolean only. */
+    CHECK(!fc.models[0].preempts);
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    preempts: true\n", &fc), RAD_OK);
+    CHECK(fc.models[0].preempts);
+    CHECK_EQ(yload("defaults: {preempts: true}\nmodels:\n  q: {model: /m/q.rad, preempts: false}\n", &fc), RAD_OK);
+    CHECK(!fc.models[0].preempts);
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    preempts: always\n"));
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    preempts: [true]\n"));
 }
 
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
@@ -393,6 +590,17 @@ TEST(scheduler_cards_and_groups) {
     CHECK(refused("scheduler: {swap-hold: forever}\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("scheduler: {swap-hold: 120s}\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("scheduler: {load-timeout: 30s, swap-hold: 60s}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK_EQ(off.idle_grace_ms, 0);   /* (local) idle-grace: off unless the file sets it */
+    fleet::FleetConfig grace;
+    CHECK_EQ(yload("scheduler: {load-timeout: 15m, swap-hold: 10m, idle-grace: 45s}\nmodels:\n  a: {model: /m/a.rad}\n", &grace), RAD_OK);
+    CHECK_EQ(grace.idle_grace_ms, 45000);
+    CHECK_EQ(off.preempt_drain_ms, 0);   /* (local) preempt-drain: drain-timeout unless the file sets it */
+    fleet::FleetConfig pd;
+    CHECK_EQ(yload("scheduler: {preempt-drain: 2m}\nmodels:\n  a: {model: /m/a.rad}\n", &pd), RAD_OK);
+    CHECK_EQ(pd.preempt_drain_ms, 120000);
+    CHECK(refused("scheduler: {preempt-drain: soon}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("scheduler: {preempt-drain: -5s}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("scheduler: {preempt-drains: 2m}\nmodels:\n  a: {model: /m/a.rad}\n"));
     fleet::FleetConfig slow;
     CHECK_EQ(yload("scheduler: {stuck-exit: 5m}\nmodels:\n  a: {model: /m/a.rad}\n", &slow), RAD_OK);
     CHECK_EQ(slow.stuck_exit_ms, 300000);

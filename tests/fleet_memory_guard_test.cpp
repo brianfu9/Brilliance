@@ -52,7 +52,7 @@ struct FleetMemoryTestAccess {
         } cleanup{gate};
         CHECK_EQ(before->prepare_unload(), RAD_E_STATE);
         CHECK(!fleet.unload(*model, 0, "test refused unload"));
-        CHECK(!fleet.take_from(*model, {}, "test refused eviction"));
+        CHECK(!fleet.take_from(*model, {}, "test refused eviction", 0));
         auto unchanged = [&] {
             CHECK(fleet.find("secondary") == model);
             CHECK(model->engine.get() == before);

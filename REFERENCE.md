@@ -499,6 +499,7 @@ GC: the model's generation config: `generation-config:`, else `<model>.generatio
 | `max-source-pixels` | a model (or `defaults:`) | the largest image or video frame the decoder accepts, before any resize (default 67108864). The media flags above default to what the container states, and do nothing for a model that takes no media | 67108864 | whole number | operator | `core/config.cpp:1633` |
 | `image-gen-max-pixels` | a model (or `defaults:`) | an image generator's largest image, in pixels (1048576: 1024 x 1024). Default: the model's. Its per-image buffers, and the activation arena with them, are sized for it; larger requests are refused | the model's | whole number | operator | `core/config.cpp:1421` |
 | `image-gen-max-refs` | a model (or `defaults:`) | the reference pictures an image generator takes a request. Default: the model's; its conditioning buffers are sized for them | the model's | whole number | operator | `core/config.cpp:1426` |
+| `mm-audio-frames` | a model (or `defaults:`) | mel frames one audio encoder pass carries (Qwen3-ASR: 104 frames/s). Default auto: the model's pass (3120 = 30 s). 0 disables audio | auto (the model's) | whole number | operator | `core/config.cpp:1421` |
 
 ### Measurement, calibration and debugging (developer)
 

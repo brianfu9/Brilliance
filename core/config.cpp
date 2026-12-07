@@ -1418,6 +1418,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "pixels). Default `auto`: 16384 when the container carries a vision tower (0 in a build\n"
                 "without a media decoder, which would refuse every media part). 0 serves text\n"
                 "only and keeps the tower off the card", &Config::mm_max_patches, 0, INT64_MAX),
+        opt_auto("--mm-audio-frames", "N",
+                "mel frames one audio encoder pass carries (Qwen3-ASR: 104 frames/s). Default\n"
+                "auto: the model's pass (3120 = 30 s). Must satisfy 104 <= N and N % 8 == 0;\n"
+                "0 disables audio", &Config::mm_audio_frames, 0, INT64_MAX),
         opt_int_z("--image-gen-max-pixels", "N",
                 "an image generator's largest image, in pixels (1048576: 1024 x 1024).\n"
                 "                              Default: the model's. Its per-image buffers, and the activation\n"

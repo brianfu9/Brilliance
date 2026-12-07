@@ -169,6 +169,11 @@ struct ServerOptions {
      * many finished videos are kept at most (the oldest go first). */
     int64_t     video_ttl_s = 3600;
     int64_t     max_videos = 32;
+    /* If set, a directory where finished videos (videos/) and generated images (images/) are
+     * saved; both subdirectories are created at startup. Saving is best effort: the response
+     * is already decided when it happens, so a failure only logs. The finished video's
+     * in-memory job is kept for video_ttl_s seconds regardless of this. */
+    std::string media_out;
     /* A shape generator (rad_declare_shape_generator) generates no text either: the text
      * endpoints answer 501 naming /generate. A shape made through /send is kept for /status for
      * as long as a video, as many at most. */
@@ -482,6 +487,11 @@ private:
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */
     void stop_videos();
+    /* A finished video or a generated image to <media_out>/<sub>/<index>-<name>. */
+    void persist_media_file(const std::string& sub, const std::string& name,
+                            const void* data, size_t len);
+    /* The next index of the sequence images and videos share (<media_out>/.index); 0 if unusable. */
+    uint64_t next_media_index();
     static json video_json(const VideoJob& j);
     /* A finished or running job's file: *res, or false with *err. */
     static bool video_content(const VideoJob& j, const HttpRequest& req, HttpResponse* res, ApiError* err);

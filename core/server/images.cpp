@@ -38,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <atomic>
 #include <ctime>
 #include <random>
 
@@ -856,7 +857,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill,
+    auto encode = [this, fmt, comp, keep_px, src_px, flatten, outfill,
                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
         std::vector<uint8_t>& px = im.px;
@@ -894,6 +895,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         if (s < 0) return s;
         *b64 = encode_b64_output(file);
+        if (!opt_.media_out.empty() && !im.preview) {
+            // persist_media_file prefixes the shared index, which keeps names unique.
+            const std::string name =
+                std::to_string(im.index) + "-seed" + std::to_string(im.seed) + "." + fmt;
+            persist_media_file("images", name, file.data(), file.size());
+        }
         return RAD_OK;
     };
     const std::string bg_out = flatten ? "opaque" : "transparent";

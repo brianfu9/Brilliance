@@ -79,6 +79,17 @@ struct PromptInput {
     int64_t              history_end = 0;
 };
 
+/* (local) Sanitized, UTF-8-bounded HTTP metadata copied from an incoming HttpRequest for
+ * activity history records across chat, ASR, realtime, media, and async video endpoints. */
+struct HttpMeta {
+    std::string peer;
+    std::string path;
+    std::string user_agent;
+    std::string forwarded_for;
+    std::string session_header;
+    std::string tag;
+};
+
 struct OaiRequest {
     Endpoint    endpoint = Endpoint::Chat;
     std::string model;
@@ -97,6 +108,13 @@ struct OaiRequest {
     std::string session_label;
     /* The X-Request-Tag header (Request::tag), "" if none. */
     std::string tag;
+    /* (local) For the dashboard's request record (Server::record): the route, the client's
+     * User-Agent and X-Forwarded-For, and its session header (X-Session-ID or
+     * X-Litellm-Session-Id, the ones llama-swap read), "" where absent. */
+    std::string path, user_agent, forwarded_for, session_header;
+    /* (local) The request as the client POSTed it, for the history's body store (History::body_at);
+     * empty when bodies are not kept (RADIANCE_HISTORY_BODIES=0). */
+    std::string raw_body;
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 

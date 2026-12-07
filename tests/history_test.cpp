@@ -16,8 +16,12 @@
 
 #include "server/history.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace rad;
@@ -321,78 +325,141 @@ TEST(a_model_s_rows_carry_its_own_cards_figures_from_the_latest_fleet_sample) {
     CHECK(!h.model_since("x", 0)["c"].contains("busy0"));
 }
 
-TEST(a_request_is_recorded_once_when_it_finishes) {
+/* (local) A finished request comes from Server::record, not from the samples: it is numbered,
+ * kept, and `since` cuts it by the time it ended (`t1`, unix milliseconds). */
+TEST(a_finished_request_is_numbered_kept_and_cut_by_since) {
     History h;
-    json s = stats(7, 100, 2.2e9, 10);
-    s["requests"] = json::parse(R"([{"id": "r1", "state": "decode", "prompt": 400, "cached": 0, "output": 10, "ctx": 410, "tps": 50},
-                                    {"id": "r2", "state": "decode", "prompt": 100, "cached": 0, "output": 5, "ctx": 105, "tps": 40}])");
-    h.model_sample("m", s, 10.0);
-    CHECK_EQ((int)h.model_since("m", 0)["requests"].size(), 0);
-    /* r1 is seen done and stays in the table for a while; r2 leaves between two samples. */
-    s["requests"] = json::parse(R"([{"id": "r1", "state": "done", "prompt": 400, "cached": 100, "output": 90, "ctx": 490,
-                                     "ttft_s": 0.25, "prefill_s": 0.5, "tps": 55}])");
-    h.model_sample("m", s, 11.0);
-    h.model_sample("m", s, 12.0);
+    h.request_done("m", json::parse(R"({"rid": "r1", "t0": 1794590850000, "t1": 1794590851000, "out": 90})"));
+    h.request_done("m", json::parse(R"({"rid": "r2", "t0": 1794590851000, "t1": 1794590852500, "out": 5})"));
     json r = h.model_since("m", 0)["requests"];
     REQUIRE_EQ((int)r.size(), 2);
-    CHECK_EQ(r[0]["id"].get<std::string>(), "r1");
-    CHECK_EQ(r[0]["out"].get<double>(), 90.0);
-    CHECK_EQ(r[0]["pf"].get<double>(), 600.0);       /* 300 fresh tokens in half a second */
-    CHECK_EQ(r[0]["ttft"].get<double>(), 0.25);
-    CHECK_EQ(r[1]["id"].get<std::string>(), "r2");
-    CHECK(r[1]["ttft"].is_null());
-    /* `since` cuts the requests as it cuts the samples. */
-    CHECK_EQ((int)h.model_since("m", 11.5)["requests"].size(), 0);
+    CHECK_EQ(r[0]["rid"].get<std::string>(), "r1");
+    CHECK_EQ(r[0]["n"].get<int64_t>(), (int64_t)1);
+    CHECK_EQ(r[1]["n"].get<int64_t>(), (int64_t)2);
+    CHECK_EQ((int)h.model_since("m", 1794590851.0)["requests"].size(), 1);
+    CHECK_EQ((int)h.model_since("m", 1794590852.5)["requests"].size(), 0);
+    CHECK_EQ((int)h.model_since("other", 0)["requests"].size(), 0);
+    /* The samples no longer make requests: a row that leaves the table records nothing. */
+    json s = stats(7, 100, 2.2e9, 10);
+    s["requests"] = json::parse(R"([{"id": "r9", "state": "decode", "prompt": 4, "cached": 0, "output": 1, "ctx": 5, "tps": 5}])");
+    h.model_sample("m", s, 10.0);
+    s["requests"] = json::array();
+    h.model_sample("m", s, 11.0);
+    CHECK_EQ((int)h.model_since("m", 0)["requests"].size(), 2);
 }
 
-/* When a finished request stays visible with state "done" carrying its final counters and then
- * ages out on a later sample, History records the final counters once (issue #793). */
-TEST(done_request_records_final_counters_once_and_ignores_subsequent_aging) {
-    History h;
-    json s = stats(7, 100, 2.2e9, 10);
-    s["requests"] = json::parse(
-        R"([{"id": "r1", "state": "decode", "prompt": 6865, "cached": 0, "output": 78, "ctx": 6943, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 81.92}])");
-    h.model_sample("m", s, 10.0);
-    s["requests"] = json::parse(
-        R"([{"id": "r1", "state": "done", "prompt": 6865, "cached": 0, "output": 128, "ctx": 6993, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 68.4}])");
-    h.model_sample("m", s, 11.0);
-    h.model_sample("m", s, 12.0);   /* still in recent_done_ window */
-    s["requests"] = json::array();
-    h.model_sample("m", s, 16.0);   /* aged out */
+namespace {
+std::string temp_dir() {
+    static std::atomic<int> seq{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) return std::string();
+    const auto p = base / ("history_test_" + std::to_string(stamp) + "_" + std::to_string(++seq));
+    std::filesystem::create_directories(p, ec);
+    return ec ? std::string() : p.string();
+}
+void remove_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+int lines_of(const std::string& path) {
+    std::ifstream in(path);
+    std::string l;
+    int n = 0;
+    while (std::getline(in, l)) n += !l.empty();
+    return n;
+}
+}  // namespace
 
-    const json out = h.model_since("m", 0);
-    REQUIRE_EQ((int)out["requests"].size(), 1);
-    const json& r = out["requests"][0];
-    CHECK_EQ(r["out"].get<double>(), 128.0);
-    CHECK_EQ(r["ctx"].get<double>(), 6993.0);
-    CHECK_NEAR(r["tps"].get<double>(), 68.4, 1e-3);
+/* (local) With a directory, the requests outlive the process: a new History reads them back,
+ * numbers on from the last, and answers all of them as columns. */
+TEST(the_request_log_survives_a_restart_and_numbers_on) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    {
+        History h;
+        h.set_dir(dir);
+        for (int i = 0; i < 3; ++i)
+            h.request_done("qwen27b", json::parse(R"({"t1": )" + std::to_string(1000 + i) + R"(, "out": 7, "ses": "s"})"));
+    }
+    CHECK_EQ(lines_of(dir + "/qwen27b.jsonl"), 3);
+    History h;
+    h.set_dir(dir);
+    CHECK_EQ((int)h.model_since("qwen27b", 0)["requests"].size(), 3);
+    h.request_done("qwen27b", json::parse(R"({"t1": 2000})"));
+    const json b = json::parse(h.requests_body("qwen27b"));
+    REQUIRE_EQ((int)b["rows"].size(), 4);
+    const json& keys = b["keys"];
+    REQUIRE_EQ(keys[0].get<std::string>(), "n");
+    CHECK_EQ(b["rows"][3][0].get<int64_t>(), (int64_t)4);
+    int ses = -1;
+    for (size_t i = 0; i < keys.size(); ++i) if (keys[i].get<std::string>() == "ses") ses = (int)i;
+    REQUIRE(ses >= 0);
+    CHECK_EQ(b["rows"][0][ses].get<std::string>(), "s");
+    CHECK(b["rows"][3][ses].is_null());
+    /* A model's name never leaves the directory. */
+    h.request_done("../x/y", json::parse(R"({"t1": 1})"));
+    CHECK_EQ(lines_of(dir + "/.._x_y.jsonl") + lines_of(dir + "/_.._x_y.jsonl"), 1);
+    remove_dir(dir);
+}
+
+/* (local) A file over the cap is cut to its newest kLogCap records when it is read. */
+TEST(the_request_log_keeps_its_newest_records_up_to_the_cap) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const int n = (int)History::kLogCap + 5;
+    {
+        std::ofstream out(dir + "/m.jsonl");
+        for (int i = 1; i <= n; ++i) out << "{\"n\":" << i << ",\"t1\":" << i << "}\n";
+        out << "{\"n\":";                         /* a torn last line */
+    }
+    History h;
+    h.set_dir(dir);
+    const json r = h.model_since("m", 0)["requests"];
+    REQUIRE_EQ((int)r.size(), History::kRequests);
+    CHECK_EQ(r[r.size() - 1]["n"].get<int64_t>(), (int64_t)n);
+    CHECK_EQ(lines_of(dir + "/m.jsonl"), (int)History::kLogCap);
+    h.request_done("m", json::parse(R"({"t1": 9999999})"));
+    const json last = h.model_since("m", 0)["requests"];
+    CHECK_EQ(last[last.size() - 1]["n"].get<int64_t>(), (int64_t)n + 1);
+    remove_dir(dir);
+}
+
+/* (local) A directory that cannot be written costs nothing but the file: requests stay in memory. */
+TEST(an_unwritable_request_log_keeps_requests_in_memory) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    const std::string blocker = dir + "/file";
+    { std::ofstream f(blocker); f << "x"; }
+    History h;
+    h.set_dir(blocker + "/sub");
+    h.request_done("m", json::parse(R"({"t1": 5})"));
+    h.request_done("m", json::parse(R"({"t1": 6})"));
+    CHECK_EQ((int)h.model_since("m", 0)["requests"].size(), 2);
+    CHECK_EQ((int)json::parse(h.requests_body("m"))["rows"].size(), 2);
+    remove_dir(dir);
 }
 
 /* A page asks for what came after the last sample time it was given. Times are sent to the
  * millisecond, so a sample taken between two milliseconds must not be later than its own sent
- * time: asked with it, the history answers with nothing of that sample, and with no request that
- * finished in it. */
-TEST(asking_with_the_last_time_given_repeats_neither_a_sample_nor_a_request) {
+ * time: asked with it, the history answers with nothing of that sample. */
+TEST(asking_with_the_last_time_given_does_not_repeat_a_sample) {
     for (double frac : { 0.0, 0.0004, 0.0006, 0.84561, 0.9996 }) {
         History h;
         json s = stats(7, 100, 2.2e9, 10);
-        s["requests"] = json::parse(R"([{"id": "r1", "state": "decode", "prompt": 40, "cached": 0, "output": 3, "ctx": 43, "tps": 50}])");
         h.model_sample("m", s, 1794590850.0 + frac);
-        s["requests"] = json::array();
-        h.model_sample("m", s, 1794590851.0 + frac);       /* r1 is gone: it finished */
+        h.model_sample("m", s, 1794590851.0 + frac);
         const json all = h.model_since("m", 0);
         REQUIRE_EQ((int)all["t"].size(), 2);
-        REQUIRE_EQ((int)all["requests"].size(), 1);
         const double last = all["t"][1].get<double>();
         /* The page sends the number back as text. */
         const double asked = std::strtod(json(last).dump().c_str(), nullptr);
         const json next = h.model_since("m", asked);
         CHECK_EQ((int)next["t"].size(), 0);
-        CHECK_EQ((int)next["requests"].size(), 0);
-        /* Asked with the sample before, it gets exactly the last one and its request. */
+        /* Asked with the sample before, it gets exactly the last one. */
         const json one = h.model_since("m", all["t"][0].get<double>());
         CHECK_EQ((int)one["t"].size(), 1);
-        CHECK_EQ((int)one["requests"].size(), 1);
         h.fleet_sample(json::parse(R"({"models": [], "cards": [{"card": 0, "free_bytes": 7}]})"), 1794590851.0 + frac);
         const json f = h.fleet_since(0);
         REQUIRE_EQ((int)f["t"].size(), 1);
@@ -428,6 +495,372 @@ TEST(a_body_carries_the_latest_sample_s_object_as_live) {
     CHECK(b["live"].is_null());
     CHECK_EQ((int)b["t"].size(), 1);
     CHECK(json::parse(h.model_body("unknown", 0))["live"].is_null());
+}
+
+namespace {
+int key_index(const json& keys, const std::string& name) {
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (keys[i].is_string() && keys[i].get<std::string>() == name) return (int)i;
+    return -1;
+}
+}  // namespace
+
+TEST(multi_model_global_n_survives_restart_and_ignores_tmp_and_torn_lines) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    {
+        History h;
+        h.set_dir(dir);
+        h.request_done("qwen27b", json::parse(R"({"t0":1000,"t1":1100,"model":"rad"})"));
+        h.request_done("qwen3-asr", json::parse(R"({"t0":1050,"t1":1200,"model":"qwen3-asr","kind":"asr","audio_s":3.5})"));
+        h.request_done("qwen-image-turbo", json::parse(R"({"t0":1100,"t1":1300,"model":"qwen-image-turbo","kind":"image"})"));
+    }
+    /* A leftover .jsonl.tmp file and a torn last line without '\n' must be ignored at startup. */
+    {
+        std::ofstream tmp(dir + "/qwen27b.jsonl.tmp");
+        tmp << "{\"n\":99999,\"t1\":99999}\n";
+    }
+    {
+        std::ofstream torn(dir + "/qwen3-asr.jsonl", std::ios::app);
+        torn << "{\"n\":88888,\"t1\":";
+    }
+
+    History h;
+    h.set_dir(dir);
+    h.request_done("qwen27b", json::parse(R"({"t0":1400,"t1":1500,"model":"qwen27b"})"));
+
+    const json page = json::parse(h.requests_page(RequestsQuery{}));
+    const json& keys = page["keys"];
+    const int i_n = key_index(keys, "n");
+    const int i_fm = key_index(keys, "fm");
+    const int i_model = key_index(keys, "model");
+    const int i_kind = key_index(keys, "kind");
+    const int i_audio = key_index(keys, "audio_s");
+    REQUIRE(i_n >= 0 && i_fm >= 0 && i_model >= 0 && i_kind >= 0 && i_audio >= 0);
+    CHECK_EQ(page["total"].get<int64_t>(), (int64_t)4);
+    CHECK(!page["has_more"].get<bool>());
+    CHECK_EQ(page["min_n"].get<int64_t>(), (int64_t)1);
+    REQUIRE_EQ((int)page["rows"].size(), 4);
+    CHECK_EQ(page["rows"][0][i_n].get<int64_t>(), (int64_t)1);
+    CHECK_EQ(page["rows"][0][i_fm].get<std::string>(), "qwen27b");
+    CHECK_EQ(page["rows"][0][i_model].get<std::string>(), "rad");
+    CHECK_EQ(page["rows"][0][i_kind].get<std::string>(), "chat");
+    CHECK_EQ(page["rows"][1][i_n].get<int64_t>(), (int64_t)2);
+    CHECK_EQ(page["rows"][1][i_fm].get<std::string>(), "qwen3-asr");
+    CHECK_EQ(page["rows"][1][i_kind].get<std::string>(), "asr");
+    CHECK_EQ(page["rows"][1][i_audio].get<double>(), 3.5);
+    CHECK_EQ(page["rows"][2][i_n].get<int64_t>(), (int64_t)3);
+    CHECK_EQ(page["rows"][2][i_fm].get<std::string>(), "qwen-image-turbo");
+    CHECK_EQ(page["rows"][2][i_kind].get<std::string>(), "image");
+    /* Global monotonic n resumed at 4 (not 88889 or 100000). */
+    CHECK_EQ(page["rows"][3][i_n].get<int64_t>(), (int64_t)4);
+    CHECK_EQ(page["rows"][3][i_fm].get<std::string>(), "qwen27b");
+    remove_dir(dir);
+}
+
+TEST(unknown_model_lookup_does_not_pollute_logs) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    History h;
+    h.set_dir(dir);
+    h.request_done("qwen27b", json::parse(R"({"t0":100,"t1":200})"));
+
+    CHECK_EQ((int)h.model_since("ghost", 0)["requests"].size(), 0);
+    CHECK_EQ((int)json::parse(h.model_body("ghost", 0))["requests"].size(), 0);
+    RequestsQuery gq;
+    gq.model = "ghost";
+    const json gp = json::parse(h.requests_page(gq));
+    CHECK_EQ((int)gp["rows"].size(), 0);
+    CHECK_EQ(gp["total"].get<int64_t>(), (int64_t)0);
+    CHECK(!gp["has_more"].get<bool>());
+    CHECK_EQ(gp["min_n"].get<int64_t>(), (int64_t)0);
+
+    const json all = json::parse(h.requests_page(RequestsQuery{}));
+    CHECK_EQ((int)all["rows"].size(), 1);
+    CHECK_EQ(all["total"].get<int64_t>(), (int64_t)1);
+    remove_dir(dir);
+}
+
+TEST(requests_page_paging_filtering_fields_and_legacy_backfill) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    /* Legacy lines without fm or kind across two models. */
+    {
+        std::ofstream a(dir + "/m1.jsonl");
+        a << "{\"n\":1,\"t0\":1000,\"t1\":1100,\"dms\":50}\n";
+        a << "{\"n\":3,\"t0\":1200,\"t1\":1300,\"dms\":60}\n";
+        a << "{\"n\":5,\"t0\":1400,\"t1\":1500,\"dms\":70}\n";
+        std::ofstream b(dir + "/m2.jsonl");
+        b << "{\"n\":2,\"t0\":1100,\"t1\":1200,\"dms\":80}\n";
+        b << "{\"n\":4,\"t0\":1300,\"t1\":1400,\"dms\":90}\n";
+        b << "{\"n\":6,\"t0\":1500,\"t1\":1600,\"dms\":100}\n";
+    }
+    History h;
+    h.set_dir(dir);
+
+    /* Newest page of 2. */
+    RequestsQuery q1;
+    q1.limit = 2;
+    const json p1 = json::parse(h.requests_page(q1));
+    const int i_n = key_index(p1["keys"], "n");
+    const int i_fm = key_index(p1["keys"], "fm");
+    const int i_kind = key_index(p1["keys"], "kind");
+    REQUIRE(i_n >= 0 && i_fm >= 0 && i_kind >= 0);
+    CHECK_EQ(p1["total"].get<int64_t>(), (int64_t)6);
+    CHECK(p1["has_more"].get<bool>());
+    CHECK_EQ(p1["min_n"].get<int64_t>(), (int64_t)5);
+    REQUIRE_EQ((int)p1["rows"].size(), 2);
+    CHECK_EQ(p1["rows"][0][i_n].get<int64_t>(), (int64_t)5);
+    CHECK_EQ(p1["rows"][0][i_fm].get<std::string>(), "m1");
+    CHECK_EQ(p1["rows"][0][i_kind].get<std::string>(), "chat");
+    CHECK_EQ(p1["rows"][1][i_n].get<int64_t>(), (int64_t)6);
+    CHECK_EQ(p1["rows"][1][i_fm].get<std::string>(), "m2");
+
+    /* Older page via before_n=5. */
+    RequestsQuery q2;
+    q2.limit = 2;
+    q2.before_n = p1["min_n"].get<int64_t>();
+    const json p2 = json::parse(h.requests_page(q2));
+    CHECK(p2["has_more"].get<bool>());
+    CHECK_EQ(p2["min_n"].get<int64_t>(), (int64_t)3);
+    REQUIRE_EQ((int)p2["rows"].size(), 2);
+    CHECK_EQ(p2["rows"][0][i_n].get<int64_t>(), (int64_t)3);
+    CHECK_EQ(p2["rows"][1][i_n].get<int64_t>(), (int64_t)4);
+
+    /* Final older page via before_n=3. */
+    RequestsQuery q3;
+    q3.limit = 2;
+    q3.before_n = p2["min_n"].get<int64_t>();
+    const json p3 = json::parse(h.requests_page(q3));
+    CHECK(!p3["has_more"].get<bool>());
+    CHECK_EQ(p3["min_n"].get<int64_t>(), (int64_t)1);
+    REQUIRE_EQ((int)p3["rows"].size(), 2);
+    CHECK_EQ(p3["rows"][0][i_n].get<int64_t>(), (int64_t)1);
+    CHECK_EQ(p3["rows"][1][i_n].get<int64_t>(), (int64_t)2);
+
+    /* Gap catch-up via after_n=3 (with limit=2 takes oldest 2 after 3: n=4, 5). */
+    RequestsQuery qa;
+    qa.after_n = 3;
+    qa.limit = 2;
+    const json pa = json::parse(h.requests_page(qa));
+    CHECK(pa["has_more"].get<bool>());
+    REQUIRE_EQ((int)pa["rows"].size(), 2);
+    CHECK_EQ(pa["rows"][0][i_n].get<int64_t>(), (int64_t)4);
+    CHECK_EQ(pa["rows"][1][i_n].get<int64_t>(), (int64_t)5);
+
+    /* Time-range + fields subset (ignoring unknown fields). */
+    RequestsQuery qt;
+    qt.t_from = 1250;
+    qt.t_to = 1350;
+    qt.fields = { "t0", "t1", "dms", "fm", "not_a_real_key" };
+    const json pt = json::parse(h.requests_page(qt));
+    REQUIRE_EQ((int)pt["keys"].size(), 4);
+    CHECK_EQ(pt["keys"][0].get<std::string>(), "t0");
+    CHECK_EQ(pt["keys"][1].get<std::string>(), "t1");
+    CHECK_EQ(pt["keys"][2].get<std::string>(), "dms");
+    CHECK_EQ(pt["keys"][3].get<std::string>(), "fm");
+    /* Overlapping [1250, 1350]: n=3 [1200,1300] (t1=1300>=1250, t0=1200<=1350) and n=4 [1300,1400]. */
+    REQUIRE_EQ((int)pt["rows"].size(), 2);
+    CHECK_EQ(pt["rows"][0][3].get<std::string>(), "m1");
+    CHECK_EQ(pt["rows"][1][3].get<std::string>(), "m2");
+    remove_dir(dir);
+}
+
+TEST(handle_history_requests_enforces_operator_ok_for_all_and_single_model) {
+    History h;
+    h.request_done("qwen27b", json::parse(R"({"t0":100,"t1":200})"));
+    h.request_done("qwen3-asr", json::parse(R"({"t0":200,"t1":300,"kind":"asr"})"));
+
+    HttpRequest req_all;
+    req_all.path = "/history/requests";
+    const HttpResponse r_all_403 = handle_history_requests(h, req_all, false);
+    CHECK_EQ(r_all_403.status, 403);
+    CHECK_EQ(json::parse(r_all_403.body)["error"]["type"].get<std::string>(), "permission_error");
+
+    HttpRequest req_model;
+    req_model.path = "/history/requests";
+    req_model.query["model"] = "qwen27b";
+    const HttpResponse r_model_403 = handle_history_requests(h, req_model, false);
+    CHECK_EQ(r_model_403.status, 403);
+
+    const HttpResponse r_all_200 = handle_history_requests(h, req_all, true);
+    CHECK_EQ(r_all_200.status, 200);
+    CHECK_EQ((int)json::parse(r_all_200.body)["rows"].size(), 2);
+
+    const HttpResponse r_model_200 = handle_history_requests(h, req_model, true);
+    CHECK_EQ(r_model_200.status, 200);
+    CHECK_EQ((int)json::parse(r_model_200.body)["rows"].size(), 1);
+
+    HttpRequest req_fields;
+    req_fields.path = "/history/requests";
+    req_fields.query["fields"] = "n,fm,kind";
+    req_fields.query["limit"] = "1";
+    const HttpResponse r_f = handle_history_requests(h, req_fields, true);
+    CHECK_EQ(r_f.status, 200);
+    const json jf = json::parse(r_f.body);
+    REQUIRE_EQ((int)jf["keys"].size(), 3);
+    CHECK(jf["has_more"].get<bool>());
+    REQUIRE_EQ((int)jf["rows"].size(), 1);
+    CHECK_EQ(jf["rows"][0][1].get<std::string>(), "qwen3-asr");
+}
+
+TEST(model_body_and_since_omit_requests_when_not_operator) {
+    History h;
+    h.request_done("m", json::parse(R"({"t1":1000})"));
+    const json s_no = h.model_since("m", 0, false);
+    CHECK(!s_no.contains("requests"));
+    const json b_no = json::parse(h.model_body("m", 0, false));
+    CHECK(!b_no.contains("requests"));
+    const json b_yes = json::parse(h.model_body("m", 0, true));
+    REQUIRE(b_yes.contains("requests"));
+    CHECK_EQ((int)b_yes["requests"].size(), 1);
+}
+
+TEST(fleet_body_activity_returns_non_adapter_model_stats_tail_and_oldest_n) {
+    History h;
+    const json s = stats(7, 100, 2.2e9, 10);
+    h.model_sample("qwen27b", s, 10.0, R"({"decode_tps":68.5})");
+    h.model_sample("qwen27b:lora", s, 10.0, R"({"decode_tps":68.5})");
+    h.model_sample("qwen3-asr", s, 10.0, R"({"decode_tps":12.0})");
+    h.fleet_sample(json::parse(R"({"models":[],"cards":[]})"), 10.0, R"({"models":[]})");
+
+    h.request_done("qwen27b", json::parse(R"({"t1":1000})"));
+    h.request_done("qwen3-asr", json::parse(R"({"t1":1100,"kind":"asr"})"));
+    h.request_done("qwen27b", json::parse(R"({"t1":1200})"));
+
+    /* When include_activity == false, matches plain fleet_body(0). */
+    CHECK_EQ(h.fleet_body(0, false, 0, {"qwen27b"}), h.fleet_body(0));
+
+    const json a1 = json::parse(h.fleet_body(0, true, 1, {"qwen27b", "qwen3-asr"}));
+    REQUIRE(a1.contains("model_stats"));
+    CHECK(a1["model_stats"].contains("qwen27b"));
+    CHECK(a1["model_stats"].contains("qwen3-asr"));
+    CHECK(!a1["model_stats"].contains("qwen27b:lora"));
+    CHECK_EQ(a1["model_stats"]["qwen27b"]["decode_tps"].get<double>(), 68.5);
+    CHECK_EQ(a1["oldest_n"].get<int64_t>(), (int64_t)0);
+    REQUIRE_EQ((int)a1["requests"].size(), 2);
+    CHECK_EQ(a1["requests"][0]["n"].get<int64_t>(), (int64_t)2);
+    CHECK_EQ(a1["requests"][1]["n"].get<int64_t>(), (int64_t)3);
+
+    /* Exceed kRequests in qwen27b so its ring evicts older records -> oldest_n reports front n. */
+    for (int i = 0; i < History::kRequests + 10; ++i)
+        h.request_done("qwen27b", json::parse(R"({"t1":)" + std::to_string(2000 + i) + "}"));
+    /* Total requests in qwen27b: 2 + (500 + 10) = 512. Evicted: 12 (n=1, 3, 4..13).
+     * Oldest kept in qwen27b ring is n=14. */
+    const json a2 = json::parse(h.fleet_body(0, true, 500, {"qwen27b", "qwen3-asr"}));
+    CHECK_EQ(a2["oldest_n"].get<int64_t>(), (int64_t)14);
+    CHECK(!a2["requests"].empty());
+    CHECK_EQ(a2["requests"][0]["n"].get<int64_t>(), (int64_t)501);
+}
+
+TEST(request_done_handles_invalid_utf8_without_throwing) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    History h;
+    h.set_dir(dir);
+    json rec = json::object();
+    rec["t1"] = 1000;
+    rec["err"] = std::string("bad\xff\xfe\x80utf8");
+    rec["ua"] = std::string("agent\xc3");
+    h.request_done("qwen27b", std::move(rec));
+
+    const json m = h.model_since("qwen27b", 0);
+    REQUIRE_EQ((int)m["requests"].size(), 1);
+    const std::string dumped = m.dump();
+    CHECK(dumped.find("\xef\xbf\xbd") != std::string::npos);
+
+    const json page = json::parse(h.requests_page(RequestsQuery{}));
+    REQUIRE_EQ((int)page["rows"].size(), 1);
+    const json fl = json::parse(h.fleet_body(0, true, 0, {"qwen27b"}));
+    REQUIRE_EQ((int)fl["requests"].size(), 1);
+    remove_dir(dir);
+}
+
+/* (local) Bodies go to their own store; the row names where, survives a restart, and the cap drops
+ * the oldest segments. */
+TEST(request_bodies_are_kept_beside_the_row_and_found_by_its_locator) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    std::string loc;
+    {
+        History h;
+        h.set_dir(dir);
+        json rec = json::parse(R"({"rid": "chatcmpl-1", "t1": 1000, "out": 3})");
+        rec["_body"] = { { "request", R"({"messages":[{"role":"user","content":"hi"}]})" },
+                         { "reply", json::array({ { { "text", "hello" }, { "finish", "stop" } } }) } };
+        h.request_done("qwen27b", rec);
+        h.request_done("qwen27b", json::parse(R"({"rid": "chatcmpl-2", "t1": 1001})"));   /* no body */
+        const json b = json::parse(h.requests_body("qwen27b"));
+        int col = -1;
+        for (size_t i = 0; i < b["keys"].size(); ++i) if (b["keys"][i] == "body") col = (int)i;
+        REQUIRE(col >= 0);
+        REQUIRE(b["rows"][0][col].is_string());
+        loc = b["rows"][0][col].get<std::string>();
+        CHECK(b["rows"][1][col].is_null());
+        /* The row itself holds no body text. */
+        CHECK(h.requests_body("qwen27b").find("hello") == std::string::npos);
+    }
+    History h;
+    h.set_dir(dir);
+    const json got = json::parse(h.body_at(loc, "chatcmpl-1"));
+    CHECK_EQ(got["reply"][0]["text"].get<std::string>(), "hello");
+    CHECK(got["request"].get<std::string>().find("\"hi\"") != std::string::npos);
+    CHECK_EQ(got["model"].get<std::string>(), "qwen27b");
+    CHECK(h.body_at(loc, "chatcmpl-other").empty());          /* rid must match */
+    CHECK(h.body_at("9:0:10", "chatcmpl-1").empty());         /* no such segment */
+    CHECK(h.body_at("../1:0:10", "chatcmpl-1").empty());      /* not a locator */
+    remove_dir(dir);
+}
+
+TEST(the_body_store_cap_drops_whole_old_segments) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    History h;
+    h.set_dir(dir);
+    h.set_body_cap(History::kBodySegBytes + (History::kBodySegBytes / 2));
+    const std::string big(History::kBodySegBytes / 3, 'x');
+    std::string first, last;
+    for (int i = 0; i < 9; ++i) {
+        json rec = json::parse(R"({"t1": 1})");
+        rec["rid"] = "r" + std::to_string(i);
+        rec["_body"] = { { "request", big }, { "reply", json::array() } };
+        h.request_done("m", rec);
+    }
+    const json b = json::parse(h.requests_body("m"));
+    int col = -1;
+    for (size_t i = 0; i < b["keys"].size(); ++i) if (b["keys"][i] == "body") col = (int)i;
+    REQUIRE(col >= 0);
+    first = b["rows"][0][col].get<std::string>();
+    last = b["rows"][8][col].get<std::string>();
+    CHECK(h.body_at(first, "r0").empty());                     /* its segment was dropped */
+    CHECK(!h.body_at(last, "r8").empty());
+    uintmax_t total = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir + "/bodies")) total += e.file_size();
+    CHECK(total <= (uintmax_t)(History::kBodySegBytes * 2));
+    remove_dir(dir);
+}
+
+/* (local) Old pkg-0077 .jsonl rows (without lora/body) load with null columns alongside new rows
+ * that carry lora. */
+TEST(legacy_pkg0077_jsonl_loads_with_lora_column) {
+    const std::string dir = temp_dir();
+    REQUIRE(!dir.empty());
+    {
+        std::ofstream out(dir + "/qwen27b.jsonl");
+        out << R"({"n":1,"t0":1000,"t1":1100,"rid":"c1","model":"qwen27b","fm":"qwen27b","kind":"chat","path":"/v1/chat/completions","sse":true,"code":200,"err":"","src":"ip:127.0.0.1","ua":"test","cache":0,"in":5,"out":2,"dn":0,"da":0,"pms":1.0,"dms":2.0,"prms":0.0,"ms":3.0,"pps":5000.0,"tps":1000.0,"ttft":1.0,"audio_s":0.0,"ses":"s1","pri":0,"tag":""})" << '\n';
+    }
+    History h;
+    h.set_dir(dir);
+    h.request_done("qwen27b", json::parse(R"({"rid":"c2","t0":1200,"t1":1300,"model":"qwen27b:ad","lora":"qwen27b:ad"})"));
+    const json p = json::parse(h.requests_body("qwen27b"));
+    const int i_lora = key_index(p["keys"], "lora");
+    const int i_body = key_index(p["keys"], "body");
+    REQUIRE(i_lora >= 0 && i_body >= 0);
+    REQUIRE_EQ((int)p["rows"].size(), 2);
+    CHECK(p["rows"][0][i_lora].is_null());
+    CHECK(p["rows"][0][i_body].is_null());
+    CHECK_EQ(p["rows"][1][i_lora].get<std::string>(), "qwen27b:ad");
+    remove_dir(dir);
 }
 
 RAD_TEST_MAIN()

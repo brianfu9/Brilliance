@@ -2730,6 +2730,19 @@ SHAPE_FN(flow_res_multistep) {
     return Opd().t(act_dt(p, n_p), { M, n }).f32({ M, n }).sig({ 1 }, 5).f32({ M, n })
         .finish("flow_res_multistep", operand, out);
 }
+SHAPE_FN(flow_mask_reimpose) {
+    const int64_t M = G("M"), n = G("n");
+    const uint32_t D = act_dt(p, n_p);
+    return Opd()
+        .t(D, { M, n })
+        .t(D, { M, n })
+        .t(D, { M, n })
+        .t_fill((uint32_t)RAD_F32, { M }, (uint32_t)RAD_FILL_SIGMOID, 0)
+        .t_idx({ RAD_VGEOM_N }, 1, 1, 0)
+        .t_fill((uint32_t)RAD_F32, { 1 }, (uint32_t)RAD_FILL_SIGMOID, 0)
+        .t(D, { M, n })
+        .finish("flow_mask_reimpose", operand, out);
+}
 SHAPE_ALIAS(gate_add, ln_mod)
 SHAPE_FN(timestep_embed) {
     const int64_t M = G("M"), n = G("n"), G = G("curve");

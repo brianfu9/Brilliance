@@ -53,6 +53,7 @@
 
 #include "front.h"
 #include "server.h"
+#include "../../arch/minimaxh3/rad_h3_latent_io.h"
 #include "loras.h"
 #include "media_req.h"
 #include "oai.h"
@@ -76,6 +77,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <random>
 #include <thread>
 #include <vector>
@@ -125,6 +127,10 @@ struct Server::VideoJob {
     bool        from_image = false;
     std::string decoder;          /* a decoder the request named other than the default */
     int32_t     w = 0, h = 0;
+    bool                 save_latent = false;
+    std::string          latent_id;
+    std::string          latent_path;
+    std::vector<uint8_t> latent_bytes;
     bool        worker_done = false;   /* its thread has nothing left to do but return */
     /* Deleted, by the server or through the Front: nothing answers for it from here on. */
     std::atomic<bool> deleted{false};
@@ -278,6 +284,7 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_samplers"] = info.unipc_only ? json::array({"unipc"}) : json::array({ "euler", "res_multistep" });
     caps["video_shift"]       = info.shift_video;
     if (info.channels > 0) caps["video_audio_shift"] = info.shift_audio;
+    if (info.can_latent) caps["video_latent_io"] = true;
 }
 
 HttpResponse Server::handle_video_create(const HttpRequest& req) {
@@ -297,12 +304,25 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     std::vector<gen::VideoRefMedia> keys, guides;
     json body = json::object();
     std::vector<uint8_t> ref_bytes;
+    std::vector<uint8_t> prev_latent_bytes, keystone_latent_bytes;
     bool has_ref = false;
     if (!req.form.empty()) {
         for (const FormPart& p : req.form) {
             if (p.name == "input_reference" && !p.filename.empty()) {
                 ref_bytes.assign(p.data.begin(), p.data.end());
                 has_ref = true;
+                continue;
+            }
+            if (p.name == "prev_latent" || p.name == "keystone_latent") {
+                if (p.data.empty())
+                    return error_response(err_bad(p.name, "'" + p.name + "' must not be empty"),
+                                          req.peer);
+                std::vector<uint8_t>& dst =
+                    (p.name == "prev_latent") ? prev_latent_bytes : keystone_latent_bytes;
+                if (!dst.empty())
+                    return error_response(err_bad(p.name, "duplicate '" + p.name + "' part"),
+                                          req.peer);
+                dst.assign(p.data.begin(), p.data.end());
                 continue;
             }
             if (p.name == "guide_audio") {
@@ -369,7 +389,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             "negative_prompt", "decoder", "loras", "lora", "guide_frame",
             "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
             "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale",
-            "audio_guidance_rescale" }, "/v1/videos", &verr))
+            "audio_guidance_rescale",
+            "save_latent", "prev_latent_job", "overlap_frames", "drop_last", "drop_first",
+            "hold_audio", "audio_drop_last", "audio_feather_ticks",
+            "degradation_protection", "context_noise_strength", "context_noise_fade",
+            "context_noise_skip_first", "keystone_latent_job", "keystone_placement",
+            "keystone_balance", "keystone_blocks", "keystone_take_from" }, "/v1/videos", &verr))
         return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
     auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
@@ -692,7 +717,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     /* ---- guidance */
     static const char* kGuide[8] = {
         "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
-        "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale", "audio_guidance_rescale",
+        "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale", "audio_guidance_rescale"
     };
     for (int i = 0; i < 8; ++i) {
         if (!has(body, kGuide[i])) continue;
@@ -740,6 +765,180 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         if (!number(body["upscale_refine_steps"], &v) || v != std::floor(v) || v < 1 || v > 1e6)
             return bad("upscale_refine_steps", "expected a positive integer");
         r->refine = (int32_t)v;
+    }
+
+    auto parse_bool_field = [&](const json& v, bool* out) -> bool {
+        if (v.is_boolean()) { *out = v.get<bool>(); return true; }
+        if (v.is_number_integer()) {
+            const int64_t iv = v.get<int64_t>();
+            if (iv == 0 || iv == 1) { *out = (iv != 0); return true; }
+            return false;
+        }
+        if (v.is_string()) {
+            std::string s = v.get<std::string>();
+            for (char& c : s) c = (char)std::tolower((unsigned char)c);
+            if (s == "true" || s == "1" || s == "yes" || s == "on") { *out = true; return true; }
+            if (s == "false" || s == "0" || s == "no" || s == "off") { *out = false; return true; }
+        }
+        return false;
+    };
+    auto parse_nonneg_int_field = [&](const json& v, int32_t* out) -> bool {
+        double d = 0;
+        if (!number(v, &d) || d != std::floor(d) || d < 0.0 || d > 1e9) return false;
+        *out = (int32_t)d;
+        return true;
+    };
+    auto load_latent_job = [&](const char* param, const std::string& job_id,
+                               std::vector<uint8_t>* out_bytes) -> std::optional<HttpResponse> {
+        if (job_id.empty() || job_id.find('/') != std::string::npos ||
+            job_id.find('\\') != std::string::npos || job_id.find("..") != std::string::npos)
+            return bad(param, "invalid job id");
+        std::string disk_path;
+        {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            for (const auto& vj : videos_) {
+                if (vj->id != job_id || vj->deleted.load()) continue;
+                if (!vj->latent_bytes.empty()) {
+                    *out_bytes = vj->latent_bytes;
+                    return std::nullopt;
+                }
+                if (!vj->latent_path.empty()) {
+                    disk_path = vj->latent_path;
+                    break;
+                }
+                return bad(param, "video '" + job_id + "' has no saved latent");
+            }
+        }
+        if (disk_path.empty() && !opt_.media_out.empty())
+            disk_path = opt_.media_out + "/latents/" + job_id + ".h3lat";
+        if (!disk_path.empty()) {
+            std::ifstream f(disk_path, std::ios::binary | std::ios::ate);
+            if (f) {
+                const std::streamoff sz = f.tellg();
+                if (sz > 0) {
+                    f.seekg(0, std::ios::beg);
+                    out_bytes->resize((size_t)sz);
+                    if (f.read(reinterpret_cast<char*>(out_bytes->data()), sz))
+                        return std::nullopt;
+                    out_bytes->clear();
+                }
+            }
+        }
+        return bad(param, "no latent found for job '" + job_id + "'");
+    };
+
+    if (has(body, "save_latent")) {
+        if (!parse_bool_field(body["save_latent"], &r->save_latent))
+            return bad("save_latent", "expected a boolean");
+    }
+    if (!prev_latent_bytes.empty() && has(body, "prev_latent_job"))
+        return bad("prev_latent_job", "specify prev_latent or prev_latent_job, not both");
+    if (has(body, "prev_latent_job")) {
+        if (!body["prev_latent_job"].is_string())
+            return bad("prev_latent_job", "expected a string job id");
+        if (auto resp = load_latent_job("prev_latent_job", body["prev_latent_job"].get<std::string>(),
+                                        &prev_latent_bytes))
+            return *resp;
+    }
+    if (!prev_latent_bytes.empty()) {
+        if (r->upscale > 1.0)
+            return bad("latent_upscale", "prev_latent cannot be combined with latent_upscale > 1");
+        rad_h3::H3Latent tmp;
+        std::string lerr;
+        if (!rad_h3::decode_h3_latent(prev_latent_bytes.data(), prev_latent_bytes.size(), &tmp,
+                                      &lerr))
+            return bad("prev_latent", "invalid .h3lat binary: " + lerr);
+        r->prev_latent_bytes = std::move(prev_latent_bytes);
+    }
+    if (!keystone_latent_bytes.empty() && has(body, "keystone_latent_job"))
+        return bad("keystone_latent_job", "specify keystone_latent or keystone_latent_job, not both");
+    if (has(body, "keystone_latent_job")) {
+        if (!body["keystone_latent_job"].is_string())
+            return bad("keystone_latent_job", "expected a string job id");
+        if (auto resp = load_latent_job("keystone_latent_job",
+                                        body["keystone_latent_job"].get<std::string>(),
+                                        &keystone_latent_bytes))
+            return *resp;
+    }
+    if (!keystone_latent_bytes.empty()) {
+        if (r->upscale > 1.0)
+            return bad("latent_upscale",
+                       "keystone_latent cannot be combined with latent_upscale > 1");
+        rad_h3::H3Latent tmp;
+        std::string lerr;
+        if (!rad_h3::decode_h3_latent(keystone_latent_bytes.data(), keystone_latent_bytes.size(),
+                                      &tmp, &lerr))
+            return bad("keystone_latent", "invalid .h3lat binary: " + lerr);
+        r->keystone_latent_bytes = std::move(keystone_latent_bytes);
+    }
+    if (has(body, "overlap_frames") &&
+        !parse_nonneg_int_field(body["overlap_frames"], &r->overlap_frames))
+        return bad("overlap_frames", "expected a non-negative integer");
+    if (has(body, "drop_last") && !parse_nonneg_int_field(body["drop_last"], &r->drop_last))
+        return bad("drop_last", "expected a non-negative integer");
+    if (has(body, "drop_first") && !parse_nonneg_int_field(body["drop_first"], &r->drop_first))
+        return bad("drop_first", "expected a non-negative integer");
+    if (has(body, "hold_audio") && !parse_bool_field(body["hold_audio"], &r->hold_audio))
+        return bad("hold_audio", "expected a boolean");
+    if (has(body, "audio_drop_last") &&
+        !parse_nonneg_int_field(body["audio_drop_last"], &r->audio_drop_last))
+        return bad("audio_drop_last", "expected a non-negative integer");
+    if (has(body, "audio_feather_ticks") &&
+        !parse_nonneg_int_field(body["audio_feather_ticks"], &r->audio_feather_ticks))
+        return bad("audio_feather_ticks", "expected a non-negative integer");
+    if (has(body, "degradation_protection") &&
+        !parse_bool_field(body["degradation_protection"], &r->degradation_protection))
+        return bad("degradation_protection", "expected a boolean");
+    if (has(body, "context_noise_strength")) {
+        double v = 0;
+        if (!number(body["context_noise_strength"], &v) || !(v >= 0.0 && v <= 1.0))
+            return bad("context_noise_strength", "expected a number in [0, 1]");
+        r->context_noise_strength = (float)v;
+    }
+    if (has(body, "context_noise_fade")) {
+        std::string s;
+        if (body["context_noise_fade"].is_string()) s = body["context_noise_fade"].get<std::string>();
+        else if (body["context_noise_fade"].is_number_integer())
+            s = std::to_string(body["context_noise_fade"].get<int64_t>());
+        else
+            return bad("context_noise_fade", "expected linear, ease, or none");
+        if (!rad_h3::parse_noise_fade(s.c_str(), &r->context_noise_fade))
+            return bad("context_noise_fade", "expected linear, ease, or none");
+    }
+    if (has(body, "context_noise_skip_first") &&
+        !parse_bool_field(body["context_noise_skip_first"], &r->context_noise_skip_first))
+        return bad("context_noise_skip_first", "expected a boolean");
+    if (has(body, "keystone_placement")) {
+        std::string s;
+        if (body["keystone_placement"].is_string()) s = body["keystone_placement"].get<std::string>();
+        else if (body["keystone_placement"].is_number_integer())
+            s = std::to_string(body["keystone_placement"].get<int64_t>());
+        else
+            return bad("keystone_placement", "expected placement name or non-negative index");
+        if (!rad_h3::parse_keystone_placement(s.c_str(), &r->keystone_placement))
+            return bad("keystone_placement", "invalid keystone_placement value");
+    }
+    if (!info.can_latent && (r->save_latent || !r->prev_latent_bytes.empty() ||
+                             !r->keystone_latent_bytes.empty()))
+        return bad(r->save_latent ? "save_latent"
+                   : !r->prev_latent_bytes.empty() ? "prev_latent" : "keystone_latent",
+                   "this model does not save or carry latents");
+    /* Keystone ATTENTION (a keystone-weighted softmax in some blocks) is not in this build; the
+     * keystone LOCK (keystone_latent / keystone_latent_job, keystone_placement) is. */
+    {
+        bool attn = has(body, "keystone_blocks") || has(body, "keystone_take_from");
+        if (has(body, "keystone_balance")) {
+            double v = 0;
+            if (!number(body["keystone_balance"], &v) || !std::isfinite(v) || v < 0.0)
+                return bad("keystone_balance", "expected a non-negative number");
+            attn = attn || v > 1.0;
+        }
+        if (attn)
+            return bad(has(body, "keystone_blocks") ? "keystone_blocks"
+                       : has(body, "keystone_take_from") ? "keystone_take_from"
+                                                         : "keystone_balance",
+                       "keystone attention (keystone_balance > 1, keystone_blocks, "
+                       "keystone_take_from) is not in this build");
     }
     bool seed_given = false;
     if (has(body, "seed")) {
@@ -1043,6 +1242,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     if (j->has_negative) j->negative = negative;
     j->from_image = !r->image.empty();
     j->decoder = decoder;
+    j->save_latent = r->save_latent;
     const double upscale = r->upscale;
     auto model_lease = deps_.front ? deps_.front->hold_active_job(this) : nullptr;
     {
@@ -1175,6 +1375,9 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             frames += e.n;
             std::lock_guard<std::mutex> lk(videos_m_);
             j->progress = 90 + (t.frames > 0 ? (int)(10LL * frames / t.frames) : 0);
+        } else if (e.kind == gen::VideoEvent::LATENT) {
+            std::lock_guard<std::mutex> lk(videos_m_);
+            j->latent_bytes = std::move(e.latent_bytes);
         }
     }
     if (st < 0) t.cancel.store(true);
@@ -1196,6 +1399,24 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             j->mp4 = std::move(file);
             if (!opt_.media_out.empty())
                 persist_media_file("videos", j->id + ".mp4", j->mp4.data(), j->mp4.size());
+            /* The saved latent: on disk under media_out when that is set (and then not kept in
+             * memory too, a long video's is up to 16 MB), in the job otherwise. Either way
+             * GET /v1/videos/{id}/latent serves it, through the Front after the model closes. */
+            if (j->save_latent && !j->latent_bytes.empty()) {
+                j->latent_id = j->id;
+                if (!opt_.media_out.empty()) {
+                    const std::string lpath = opt_.media_out + "/latents/" + j->id + ".h3lat";
+                    std::string lerr;
+                    if (rad_h3::write_h3_latent_file(lpath, j->latent_bytes.data(),
+                                                     j->latent_bytes.size(), &lerr)) {
+                        j->latent_path = lpath;
+                        std::vector<uint8_t>().swap(j->latent_bytes);
+                    } else {
+                        RAD_WARN("video %s: the latent could not be saved to %s: %s",
+                                 j->id.c_str(), lpath.c_str(), lerr.c_str());
+                    }
+                }
+            }
             auto sec = [](int64_t a, int64_t b) { return (double)(b - a) / 1e9; };
             const std::string steps = t.t_upscaled_ns > 0
                 ? rad::fmt("small steps %.1f s, upscale %.2f s, full steps %.1f s",
@@ -1239,6 +1460,12 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
                     HttpResponse res;
                     ApiError e;
                     if (video_content(*j, q, &res, &e)) return res;
+                    return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
+                }
+                if (q.path.size() > 7 && q.path.compare(q.path.size() - 7, 7, "/latent") == 0) {
+                    HttpResponse res;
+                    ApiError e;
+                    if (video_latent(*j, q, &res, &e)) return res;
                     return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
                 }
                 return HttpResponse::json_body(200, json_dump(video_json(*j)));
@@ -1351,6 +1578,8 @@ json Server::video_json(const VideoJob& j) {
     }
     if (j.from_image) o["input_reference"] = true;
     if (!j.decoder.empty()) o["decoder"] = j.decoder;
+    if (!j.latent_id.empty()) o["latent_id"] = j.latent_id;
+    if (!j.latent_path.empty()) o["latent_path"] = j.latent_path;
     o["remixed_from_video_id"] = nullptr;
     if (j.failed) {
         json e;
@@ -1495,6 +1724,85 @@ HttpResponse Server::handle_video_content(const HttpRequest& req) {
         }
     return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
                           req.peer);
+}
+
+bool Server::video_latent(const VideoJob& j, const HttpRequest&, HttpResponse* res, ApiError* err) {
+    if (j.status != "completed") {
+        *err = err_bad("id", "video '" + j.id + "' is " + j.status +
+                                 (j.failed ? ": " + j.err_message : ""));
+        return false;
+    }
+    if (!j.latent_bytes.empty()) {
+        res->content_type = "application/octet-stream";
+        res->body.assign((const char*)j.latent_bytes.data(), j.latent_bytes.size());
+        return true;
+    }
+    if (!j.latent_path.empty()) {
+        std::ifstream f(j.latent_path, std::ios::binary | std::ios::ate);
+        if (f) {
+            const std::streamoff sz = f.tellg();
+            if (sz > 0) {
+                f.seekg(0, std::ios::beg);
+                res->body.resize((size_t)sz);
+                if (f.read(&res->body[0], sz)) {
+                    res->content_type = "application/octet-stream";
+                    return true;
+                }
+                res->body.clear();
+            }
+        }
+    }
+    *err = err_bad("id", "video '" + j.id + "' has no saved latent");
+    err->status = 404;
+    err->type = "not_found_error";
+    return false;
+}
+
+HttpResponse Server::handle_video_latent(const HttpRequest& req) {
+    if (!deps_.videos)
+        return error_response(err_not_implemented("/v1/videos requires a video generation model"),
+                              req.peer);
+    const std::string id = req.param("id");
+    if (id.empty() || id.find('/') != std::string::npos || id.find('\\') != std::string::npos ||
+        id.find("..") != std::string::npos) {
+        return error_response(err_bad("id", "invalid video id"), req.peer);
+    }
+    {
+        std::lock_guard<std::mutex> lk(videos_m_);
+        for (const auto& j : videos_) {
+            if (j->id == id) {
+                if (j->deleted.load()) {
+                    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
+                    e.status = 404;
+                    e.type = "not_found_error";
+                    return error_response(e, req.peer);
+                }
+                HttpResponse res;
+                ApiError e;
+                return video_latent(*j, req, &res, &e) ? res : error_response(e, req.peer);
+            }
+        }
+    }
+    if (!opt_.media_out.empty()) {
+        const std::string disk_path = opt_.media_out + "/latents/" + id + ".h3lat";
+        std::ifstream f(disk_path, std::ios::binary | std::ios::ate);
+        if (f) {
+            const std::streamoff sz = f.tellg();
+            if (sz > 0) {
+                f.seekg(0, std::ios::beg);
+                HttpResponse res;
+                res.body.resize((size_t)sz);
+                if (f.read(&res.body[0], sz)) {
+                    res.content_type = "application/octet-stream";
+                    return res;
+                }
+            }
+        }
+    }
+    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
+    e.status = 404;
+    e.type = "not_found_error";
+    return error_response(e, req.peer);
 }
 
 }  /* namespace server */

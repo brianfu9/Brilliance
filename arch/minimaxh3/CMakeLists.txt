@@ -11,5 +11,6 @@ endif()
 # geometry: pure host arithmetic, which tests/ref2va_pack_test.cpp and tests/vae_geom_test.cpp
 # compile in directly.
 rad_add_plugin(minimaxh3 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/minimaxh3.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/rad_h3_latent_io.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/rad_ref2va_pack.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/rad_vae_geom.cpp)

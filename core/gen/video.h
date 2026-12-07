@@ -26,7 +26,7 @@ namespace gen {
 
 /* One thing a request has made. */
 struct VideoEvent {
-    enum Kind { STEP = 1, AUDIO = 2, FRAMES = 3, LENGTH = 4 };
+    enum Kind { STEP = 1, AUDIO = 2, FRAMES = 3, LENGTH = 4, LATENT = 5 };
     int                  kind = 0;
     int32_t              steps_done = 0;   /* STEP: denoising steps finished */
     /* AUDIO: the whole soundtrack, interleaved, in [-1, 1]. */
@@ -35,6 +35,7 @@ struct VideoEvent {
      * the `n` frames the model chose for a request that named no length, before any step. */
     int32_t              first = 0, n = 0;
     std::vector<uint8_t> rgb;
+    std::vector<uint8_t> latent_bytes;
 };
 
 /* As Ticket (gen.h) is for an image: the driver thread writes, the caller reads. */
@@ -126,6 +127,22 @@ struct VideoRequest {
     int32_t  lora_slot = -1;
     std::shared_ptr<void> lora_hold;
     std::shared_ptr<VideoTicket> ticket;
+    /* Geiru carry (rad_h3_latent_io.h): save this video's latent (.h3lat); the previous clip's
+     * latent, its tail held at this clip's start; a keystone latent locked into latent 0. */
+    bool                 save_latent = false;
+    std::vector<uint8_t> prev_latent_bytes;
+    std::vector<uint8_t> keystone_latent_bytes;
+    int32_t              overlap_frames = 0;
+    int32_t              drop_last = 0;
+    int32_t              drop_first = 0;
+    bool                 hold_audio = true;
+    int32_t              audio_drop_last = 0;       /* frames */
+    int32_t              audio_feather_ticks = 0;   /* 40 Hz steps */
+    bool                 degradation_protection = true;
+    float                context_noise_strength = 0.0f;
+    int32_t              context_noise_fade = 0;    /* rad_h3::H3NoiseFade */
+    bool                 context_noise_skip_first = true;
+    int32_t              keystone_placement = 0;    /* rad_h3::H3KeystonePlacement */
 };
 
 /* A request's shape under a declaration: frames, latent grid, soundtrack latents and the rows of

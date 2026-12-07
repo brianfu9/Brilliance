@@ -121,7 +121,8 @@ enum { kTextLayers = 50 };
 /* The longest prompt, in tokens. A structured prompt in the model's own style is about 1500; one
  * that shows reference pictures carries their vision tokens too, about 3000 for a few. */
 enum { kMaxText = 8192 };
-/* Requests holding state at once: one denoising, one conditioned and waiting. */
+/* Requests holding state at once: one denoising, one conditioned and waiting. The default;
+ * RADIANCE_H3_LANES may lower it to as few as one. */
 enum { kMaxLanes = 2 };
 /* Model evaluations a request may take (kMaxSteps), and the default sigma grid points (the
  * terminal 0 included, so one more than the evaluations). */
@@ -131,7 +132,7 @@ enum { kMaxSteps = 64, kDefSteps = 50 };
 enum { kFps = 24, kFpc = 17, kFtail = 5, kLpc = 5, kLtail = 2, kDecLat = 7 };
 enum { kMinChunks = 7, kMaxChunks = 20, kDefChunks = 7 };
 /* Space: 16 pixels a latent, 2 x 2 latents a patch; sides multiples of 32 from 256, at most the
- * 1344 x 768 canvas's area, 4:1 at most. */
+ * 1344 x 768 canvas's area, 4:1 at most. The default; RADIANCE_H3_MAX_AREA may lower it. */
 enum { kScale = 16, kPatch = 2, kMult = 32, kMinSide = 256, kMaxAspect = 4 };
 enum { kDefW = 1344, kDefH = 768, kMaxArea = kDefW * kDefH };
 /* The soundtrack. */
@@ -191,9 +192,29 @@ static int64_t tiles_of(int64_t lat_h, int64_t lat_w) {
     return (int64_t)tile_starts(lat_h).size() * (int64_t)tile_starts(lat_w).size();
 }
 
+/* The deployment's pixel limit: kMaxArea unless RADIANCE_H3_MAX_AREA names a smaller one. */
+static int64_t h3_max_area() {
+    if (const char* env = std::getenv("RADIANCE_H3_MAX_AREA")) {
+        const long long v = std::strtoll(env, nullptr, 10);
+        if (v > 0) return std::min<int64_t>(kMaxArea, v);
+    }
+    return kMaxArea;
+}
+
 /* Whether a frame of w x h pixels is one this model makes. */
 static int64_t video_area(int64_t requested) {
-    return requested > 0 ? std::min<int64_t>(requested, kMaxArea) : (int64_t)kMaxArea;
+    const int64_t cap = h3_max_area();
+    return requested > 0 ? std::min<int64_t>(requested, cap) : cap;
+}
+
+/* The lanes a deployment keeps at once: kMaxLanes unless RADIANCE_H3_LANES names fewer (1 at
+ * most kMaxLanes). */
+static int64_t h3_max_lanes() {
+    if (const char* env = std::getenv("RADIANCE_H3_LANES")) {
+        const long v = std::strtol(env, nullptr, 10);
+        if (v >= 1) return std::min<int64_t>(kMaxLanes, v);
+    }
+    return kMaxLanes;
 }
 
 static bool size_ok(int64_t w, int64_t h, int64_t area) {
@@ -375,6 +396,7 @@ struct Model {
     int64_t W = 1, Ws = 0;       /* ranks, and a rank's share of a modality's six vectors */
     int64_t maxV = 0, maxA = 0;  /* a lane's video and soundtrack latent rows */
     int64_t max_area = kMaxArea;
+    int64_t lanes = kMaxLanes;   /* the lanes kept at once (RADIANCE_H3_LANES may lower it) */
     int64_t tiles = 0, tpr = 0;  /* the most tiles a decode carries, and a rank's share of them */
     int64_t enc_tiles = 0;      /* reference images have their own bounds */
 
@@ -947,9 +969,9 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
 
     /* The lane's tables, a cell a modulation group, kMaxSegs of them. */
-    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { (int64_t)kMaxLanes * S, L * kMaxSegs * m.Ws },
+    m.b_ada = decl_b(b, nm.f("lane.ada"), RAD_BF16, { m.lanes * S, L * kMaxSegs * m.Ws },
                      RAD_BUF_PERSIST);
-    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { (int64_t)kMaxLanes * S, kMaxSegs * 2 * D },
+    m.b_nout = decl_b(b, nm.f("lane.nout"), RAD_BF16, { m.lanes * S, kMaxSegs * 2 * D },
                       RAD_BUF_PERSIST);
     const int64_t ada_rows = 6 * D;   /* one modality's six vectors */
     m.dit.resize((size_t)L);
@@ -1046,7 +1068,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const double theta = rad_meta_getf(meta, "transformer.rope_theta", 10000.0);
     const int64_t rf = rad_meta_geti(meta, "transformer.rope_freq_dim", 16);
     const int gx = kGrpDit;
-    const int64_t La = (int64_t)kMaxLanes;
+    const int64_t La = m.lanes;
 
     /* ---- the lanes' latents, and the first step's noise */
     m.b_vstate = decl_b(b, nm.f("lane.video"), RAD_F32, { La * m.maxV, kPatchVals }, RAD_BUF_PERSIST);
@@ -1085,13 +1107,16 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(m.dit[0].down.probe(b, nm, g, nm.f("dit.blk.0.ffn_down"),
                                      { nm.ckpt("transformer.transformer_blocks.0.ff.net.2.weight") }));
     m.dit_i8 = m.dit[0].down.probed_i8;
-    // Rotated W4A8 consumes the same 128-column int8 activation groups as W8A8,
+    // Rotated W4A8/W5A8/i8a8h consumes the same 128/256-column int8 activation groups,
     // after applying the weight's Hadamard basis to its inputs.
     RadEncoding dit_encoding{};
     const bool dit_rotated = weight_enc(b, nm.f("dit.blk.0.ffn_down.weight"), &dit_encoding) &&
-                             linear_is_wnh(dit_encoding);
-    if (dit_rotated && !rad_op_declared(b, "rms_mod_had_quant_i8g")) {
-        fprintf(stderr, "radiance: minimaxh3: rotated W4A8 requires rms_mod_had_quant_i8g\n");
+                             (linear_is_w8h(dit_encoding) || linear_is_wnh(dit_encoding));
+    const int64_t dit_g8 = dit_rotated ? linear_w8h_group(dit_encoding) : (int64_t)RAD_SCALE_GROUP;
+    if (dit_rotated && (!rad_op_declared(b, "rms_mod_had_quant_i8g") ||
+                        !rad_op_declared(b, "had_quant_act_i8g"))) {
+        fprintf(stderr, "radiance: minimaxh3: rotated DiT requires rms_mod_had_quant_i8g and "
+                        "had_quant_act_i8g\n");
         return RAD_E_UNSUPPORTED;
     }
     m.op_text = rw(b, RAD_OP(b, "lane_gather",
@@ -1110,7 +1135,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return RAD_E_INVAL;
 
     /* ---- the blocks */
-    RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "dit.hm", D, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "dit.hm", D, 0, m.dit_i8, !m.dit_i8, dit_g8));
     /* rms_mod_quant_i8 writes a_hm's int8 codes, as rms_mod_quant_fp8 writes its E4M3 ones. */
     m.a_hm.q8_fed = m.dit_i8;
     m.a_hm.q8_rot = dit_rotated;
@@ -1130,7 +1155,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_v8 = decl_b(b, nm.f("dit.v8"), RAD_F8E4M3, { T, qd });
     m.b_vs = decl_b(b, nm.f("dit.vs"), RAD_F32, { qd });
     m.a_attn.x = decl_b(b, nm.f("dit.attn"), RAD_BF16, { T, qd });
-    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "dit.attn", qd, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "dit.attn", qd, 0, m.dit_i8, !m.dit_i8, dit_g8));
     /* q_attn writes the int8 codes the output projection reads. */
     m.a_attn.q8_fed = m.dit_i8;
     m.a_attn.q8_rot = dit_rotated;
@@ -1139,7 +1164,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     if (g.world > 1) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ao));
     m.b_gu = decl_b(b, nm.f("dit.gate_up"), RAD_BF16, { T, 2 * g.n_ff });
     m.a_ffn.x = decl_b(b, nm.f("dit.ffn"), RAD_BF16, { T, g.n_ff });
-    RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "dit.ffn", g.n_ff, 0, m.dit_i8, !m.dit_i8));
+    RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "dit.ffn", g.n_ff, 0, m.dit_i8, !m.dit_i8, dit_g8));
     const char* sections = nm.f("%lld %lld %lld", (long long)rf, (long long)rf, (long long)rf);
     const int64_t ff_all = g.n_ff_all;
 
@@ -1150,7 +1175,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                          : m.dit_i8 ? "rms_mod_quant_i8" : "rms_mod_quant_fp8";
         rad_op op = RAD_OP(b, norm,
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
-                                      RAD_INT("group", RAD_SCALE_GROUP),
+                                      RAD_INT("group", dit_g8),
                                       RAD_INT("gated", gated ? 1 : 0), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(w));
         if (!op) return op;
@@ -1637,7 +1662,7 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         if (!m.op_vgather) return RAD_E_INVAL;
     }
     const int64_t fmax = (int64_t)kFpc + kFtail;
-    m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { (int64_t)kMaxLanes * kFtail * m.max_area, 3 },
+    m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { m.lanes * kFtail * m.max_area, 3 },
                       RAD_BUF_PERSIST);
     m.b_frames = decl_b(b, nm.f("frames_out"), RAD_U8, { fmax * m.max_area, 3 }, RAD_BUF_PERSIST);
     m.op_stitch = rw(b, RAD_OP(b, "vtile_stitch",
@@ -2705,6 +2730,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.maxA = kAudioCh * max_audio();
     m.tiles = max_tiles(m.max_area);
     m.tpr = (m.tiles + m.W - 1) / m.W;
+    m.lanes = h3_max_lanes();   /* read once here; the lanes' buffers and every step use it */
     if (gd.n_layer >= kGrpAda - kGrpDit - 1 || gd.n_layer > kGrpVae - kGrpAda ||
         m.gt.n_layer >= kGrpRefiner) {
         fprintf(stderr, "radiance: minimaxh3: the networks are too deep for the weight groups\n");
@@ -2735,7 +2761,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- in issue order: the conditioning pass, the step, the soundtrack, the frames */
-    m.b_text = decl_b(b, nm.f("lane.text"), RAD_BF16, { (int64_t)kMaxLanes * kMaxText, m.D },
+    m.b_text = decl_b(b, nm.f("lane.text"), RAD_BF16, { m.lanes * kMaxText, m.D },
                       RAD_BUF_PERSIST);
     RAD_ARCH_TRY(declare_lora_names(b, m));
     RAD_ARCH_TRY(declare_te(b, meta, m));
@@ -2801,7 +2827,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         d.shift_video = rad_meta_getf(meta, "scheduler.shift", 12.0);
         d.shift_audio = rad_meta_getf(meta, "audio_scheduler.shift", 3.0);
-        d.max_lanes = kMaxLanes;
+        d.max_lanes = m.lanes;
         d.frames_out = m.b_frames;
         d.audio_out = m.b_audio;
         if (m.ups) {
@@ -3044,7 +3070,7 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const Geom& g = m.gd;
     const int64_t R = batch->n_tok, lane = V->lane, nt = V->geom.n_text;
     const int64_t arows = (int64_t)kAudioCh * V->geom.n_audio;
-    const int64_t D = m.D, qd = g.q_dim(), L = g.n_layer, La = kMaxLanes;
+    const int64_t D = m.D, qd = g.q_dim(), L = g.n_layer, La = m.lanes;
     const RadOperand lane_d = praw(V->lane_d, RAD_I32, 1);
 
     /* With references the sequence is the pack's: the reference blocks between the prompt and
@@ -3155,7 +3181,7 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     const RadOperand pos = praw2(V->pos, RAD_F32, 3, R);
     /* Chunk k of block l's six, for every group: on rank k / (6 / world), at its column. */
-    const int64_t per = 6 / g.world, nD = D / RAD_SCALE_GROUP;
+    const int64_t per = 6 / g.world, nD = D / m.a_hm.cg();
     auto mod = [&](int64_t l, int k, int chunks) {
         const int64_t r = k / per;
         return bcol_at(m.b_modg, r * L * kMaxSegs + l * kMaxSegs, m.Ws, (k % per) * D, chunks * D,

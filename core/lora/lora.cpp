@@ -325,7 +325,7 @@ constexpr int64_t kLoraTransformWidth = 128;
  * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
 bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
     if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
-        w.enc.n_planes == 0 ||
+        w.enc.n_planes == 0 || rad_enc_fwht(&w.enc) != kLoraTransformWidth ||
         std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) != 0)
         return false;
     const char* dtype = op.base.get_s("dtype");
@@ -335,13 +335,16 @@ bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightIn
         (w.enc.plane[0].dtype == RAD_I8 || rad_enc_is(&w.enc, "trellis") ||
          rad_enc_is(&w.enc, "affine")))
         return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
-    if (std::strcmp(dtype, "w4a8i8_asym") != 0 || group != kLoraTransformWidth ||
-        w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
+    const uint32_t cd = w.enc.plane[0].dtype;
+    const bool w4 = std::strcmp(dtype, "w4a8i8_asym") == 0 && cd == RAD_U4;
+    const bool w5 = std::strcmp(dtype, "w5a8i8") == 0 && cd == RAD_U5;
+    if ((!w4 && !w5) || group != kLoraTransformWidth ||
+        !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
         return false;
     const RadEncPlane* scale = rad_enc_plane(&w.enc, "scale");
     const RadEncPlane* zero = rad_enc_plane(&w.enc, "zero");
     return w.enc.plane[0].block[1] == 1 && scale && zero && scale->dtype == RAD_F16 &&
-           (zero->dtype == RAD_U8 || zero->dtype == RAD_U4) &&
+           (zero->dtype == RAD_U8 || zero->dtype == cd) &&
            scale->block[0] == 1 && zero->block[0] == 1 &&
            scale->block[1] == group && zero->block[1] == group;
 }
@@ -729,8 +732,30 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
     std::map<rad_weight, int32_t> pool_of;
     std::vector<size_t> first_site;
     for (size_t i = 1; i < prog.ops.size(); ++i) {
+        const OpInfo& op = prog.ops[i];
+        if (!op_live(op)) continue;
+        if (gen_scope(prog) && (op.op == "gemm_nt_q" || op.op == "gemm_nt_q_bias")) {
+            const rad_weight wb = b_weight(op);
+            if (wb && wb < prog.weights.size() && targeted_idx(prog, mi, wb, targets)) {
+                const WeightInfo& wi = prog.weights[wb];
+                const char* dt = op.base.get_s("dtype");
+                const bool rot_dt = dt && (std::strcmp(dt, "i8a8h") == 0 ||
+                                           std::strcmp(dt, "w4a8i8_asym") == 0 ||
+                                           std::strcmp(dt, "w5a8i8") == 0);
+                if (wi.enc_known &&
+                    (rot_dt || std::strncmp(wi.enc.transform, "fwht", 4) == 0) &&
+                    (rad_enc_fwht(&wi.enc) != kLoraTransformWidth ||
+                     std::strncmp(wi.enc.transform, "fwht128", RAD_ENC_STR) != 0)) {
+                    return fail(err, RAD_E_UNSUPPORTED,
+                                fmt("weight '%s' (%s) uses transform '%.*s'; rotated LoRA "
+                                    "requires fwht128",
+                                    wi.name.c_str(), dt ? dt : "?",
+                                    (int)RAD_ENC_STR, wi.enc.transform));
+                }
+            }
+        }
         rad_weight b = 0;
-        if (!op_live(prog.ops[i]) || !op_is_site(prog, prog.ops[i], &b, nullptr)) continue;
+        if (!op_is_site(prog, op, &b, nullptr)) continue;
         if (!targeted_idx(prog, mi, b, targets)) continue;
         if (other_reader.count(prog.weights[b].source)) continue;
         if (gen_scope(prog)) {

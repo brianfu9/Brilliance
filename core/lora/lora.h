@@ -154,7 +154,7 @@ bool source_targeted(const Program& prog, const TargetSet& targets, const std::s
  * gemm_nt and gemm_nt_bias without `act` read plain activations, including when the kernel's
  * layout presents transformed stored weights in the plain basis. gemm_nt_q without pb1/pb2,
  * with K == the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a
- * generator's supported fwht128 INT8/asymmetric U4 path adapts in the rotated input basis. */
+ * generator's supported fwht128 INT8/asymmetric U4/U5 path adapts in the rotated input basis. */
 bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::string* why);
 
 /* Every op that reads a targeted weight (any view of it) and is not a capable site over it. */

@@ -5,6 +5,18 @@
 #include "../arch/minimaxh3/rad_ref2va_pack.cpp"
 #include "../arch/minimaxh3/rad_vae_geom.cpp"
 
+#include <cstdlib>
+
+/* Portable environment overrides (tests/arch_test.cpp's Tp2PipelineEnv does the same on
+ * Windows). */
+#ifdef _WIN32
+static void env_set(const char* name, const char* value) { _putenv_s(name, value); }
+static void env_unset(const char* name) { _putenv_s(name, ""); }
+#else
+static void env_set(const char* name, const char* value) { setenv(name, value, 1); }
+static void env_unset(const char* name) { unsetenv(name); }
+#endif
+
 TEST(h3_output_limits_cover_every_accepted_canvas) {
     using namespace minimaxh3;
     for (const int64_t requested : {int64_t(256 * 256), int64_t(864 * 480), int64_t(kMaxArea), INT64_MAX}) {
@@ -424,6 +436,55 @@ TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
         }
 }
 
+/* Matches minimax-h3-u5-curve.recipe: te & dit use u5 zero=u8 group=128 scale=f16 / fwht128
+ * (w5a8i8), and ref uses i8 group=256 scale=u8 scale2=bf16 / fwht128 (i8a8h). */
+TEST(h3_u5_curve_recipe_declares_w5a8i8_dit_with_i8a8h_refiner) {
+    auto meta = h3_fixture();
+    auto u5_enc = rad_enc_affine(RAD_U5, RAD_F16, 1, 128);
+    rad_enc_copy_str(u5_enc.transform, "fwht128");
+    rad_enc_add_plane(&u5_enc, "zero", RAD_U8, 1, 128);
+    auto iq8r_enc = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_copy_str(iq8r_enc.transform, "fwht128");
+    rad_enc_add_plane(&iq8r_enc, "scale.1", RAD_BF16, 1, 0);
+
+    for (const bool supported : {true, false}) {
+        RadBuilder builder;
+        builder.encs.push_back({"te.blk.", u5_enc});
+        builder.encs.push_back({"ref.blk.", iq8r_enc});
+        builder.encs.push_back({"dit.blk.", u5_enc});
+        builder.encs.push_back({"venc.cin.weight", rad_enc_plain(RAD_F32)});
+        if (!supported) builder.undeclared.insert("had_quant_act_i8g");
+        auto ctx = build_ctx(0, 1);
+        ctx.max_tok = 1000000;
+        const int rc = minimaxh3::declare(&builder, meta.meta(), &ctx);
+        /* Without the rotating quantizer the first rotated linear refuses: the text encoder's
+         * (RAD_E_INVAL) or the DiT's (RAD_E_UNSUPPORTED). Either way the model does not load. */
+        if (!supported) { CHECK(rc != RAD_OK); continue; }
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK(model.te_i8);
+        CHECK_EQ(model.te_g8, 128);
+        CHECK(model.ref_i8);
+        CHECK_EQ(model.ref_g8, 256);
+        CHECK(model.dit_i8);
+        CHECK(model.a_hm.q8_rot);
+        CHECK(model.a_attn.q8_rot);
+        const auto* te_gemm = builder.op_of(model.te[0].qkv.op);
+        const auto* ref_gemm = builder.op_of(model.rb[0].qkv.op);
+        const auto* dit_gemm = builder.op_of(model.dit[0].down.op);
+        REQUIRE(te_gemm && ref_gemm && dit_gemm);
+        CHECK_EQ(pstr(te_gemm, "dtype"), std::string("w5a8i8"));
+        CHECK_EQ(pint(te_gemm, "group"), 128);
+        CHECK_EQ(pstr(ref_gemm, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(ref_gemm, "group"), 256);
+        CHECK_EQ(pstr(dit_gemm, "dtype"), std::string("w5a8i8"));
+        CHECK_EQ(pint(dit_gemm, "group"), 128);
+        int mod_rot = 0;
+        for (const auto& op : builder.ops) mod_rot += op.op == "rms_mod_had_quant_i8g";
+        CHECK(mod_rot > 0);
+    }
+}
+
 /* Reference clips and pictures use the same device encoder graph on every rank. */
 TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
     for (bool same_final_width : {false, true}) {
@@ -528,4 +589,47 @@ TEST(h3_audio_decoder_declares_the_weight_names_baked_containers_hold) {
     for (const auto& n : aud) CHECK(n.rfind("aud.activation_post", 0) != 0);
 }
 
+TEST(h3_env_overrides_cap_the_area_and_the_lanes) {
+    using namespace minimaxh3;
+    const char* area_env = "RADIANCE_H3_MAX_AREA";
+    const char* lanes_env = "RADIANCE_H3_LANES";
+    env_unset(area_env);
+    env_unset(lanes_env);
+    /* The overrides are process-wide: clear them on every exit path, so a failed check does not
+     * leak them into the later cases. */
+    struct EnvGuard {
+        const char* area = "RADIANCE_H3_MAX_AREA";
+        const char* lanes = "RADIANCE_H3_LANES";
+        ~EnvGuard() { env_unset(area); env_unset(lanes); }
+    } guard;
+
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video.max_area, kMaxArea);
+    CHECK_EQ(recorded_video.max_lanes, kMaxLanes);
+
+    env_set(area_env, "414720");   /* 864 x 480 */
+    env_set(lanes_env, "1");
+    CHECK_EQ(video_area(0), 414720);
+    CHECK_EQ(video_area(INT64_MAX), 414720);
+    CHECK_EQ(video_area(int64_t(256 * 256)), int64_t(256 * 256));
+    RadBuilder capped;
+    h3_encodings(capped);
+    REQUIRE_EQ(minimaxh3::declare(&capped, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video.max_area, 414720);
+    CHECK_EQ(recorded_video.max_lanes, 1);
+
+    /* Out-of-range values fall back: the area never grows past kMaxArea, the lanes never past
+     * kMaxLanes. */
+    env_set(area_env, "999999999999");
+    CHECK_EQ(video_area(0), kMaxArea);
+    env_set(lanes_env, "99");
+    CHECK_EQ(h3_max_lanes(), kMaxLanes);
+    env_set(lanes_env, "0");
+    CHECK_EQ(h3_max_lanes(), kMaxLanes);
+}
 RAD_TEST_MAIN()

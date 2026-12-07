@@ -1,13 +1,18 @@
 // The fleet: what is on each card, what every model is doing, and how that moved over the window.
-import { useMemo } from "react"
+import { useCallback, useEffect, useMemo } from "react"
+import { ModelLoad } from "@/components/model-load"
+import { ModelSwitch } from "@/components/model-switch"
 import { Chart, Legend, type Line } from "@/components/chart"
-import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_CODE, stateOf, type Part } from "@/components/bits"
+import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, type Part } from "@/components/bits"
+import { FleetActivity } from "@/components/activity/FleetActivity"
+import { QueuePanel } from "@/components/activity/QueuePanel"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import type { Fleet, FleetModel } from "@/lib/api"
-import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
-import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
-import { hrefOf, useRange } from "@/lib/ui"
+import type { Fleet, FleetDisk, FleetModel } from "@/lib/api"
+import { bytesParts, fBytes, fDur, fin, fNum } from "@/lib/format"
+import { fleet as fleetScope, useFleetRequestLog, useScope, type Series } from "@/lib/store"
+import { hrefOf, overviewHref, useRange, useRoute } from "@/lib/ui"
+import { RangeToggle } from "@/components/range"
 
 const hue = (i: number) => `var(--series-${(i % 8) + 1})`
 // What a model holds on one accelerator: the server's figure for it in any state, so a model that
@@ -23,12 +28,31 @@ const held = (m: FleetModel) =>
 export function Overview() {
   const scope = useScope(fleetScope)
   const range = useRange()
+  const route = useRoute()
+
+  // Ref-counted opt-in: send `?activity=1&after_n=...` ONLY while Overview is mounted.
+  useEffect(() => {
+    fleetScope.acquireActivity()
+    return () => { fleetScope.releaseActivity() }
+  }, [])
+
+  const log = useFleetRequestLog(scope)
+
   const live = scope.live
-  if (!live) return <Empty className="m-6">{scope.error ?? "Waiting for data…"}</Empty>
   // A served adapter is listed as a child of its model, with the model's state and counters: the
   // overview counts and draws the models themselves.
-  const f = { ...live, models: live.models.filter((m) => m.adapter !== true) }
-  const hueOf = new Map(f.models.map((m, i) => [m.id, hue(i)]))
+  const nonAdapterModels = live ? live.models.filter((m) => m.adapter !== true) : []
+  const modelKey = nonAdapterModels.map((m) => `${m.id}:${(m.cards ?? []).join(",")}`).join("|")
+  // Stabilize models & hueOf across 5 Hz polls so memoized <FleetActivity> never re-renders on ticks.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableModels = useMemo(() => nonAdapterModels, [modelKey])
+  const hueOf = useMemo(() => new Map(stableModels.map((m, i) => [m.id, hue(i)])), [stableModels])
+  const onSelectModel = useCallback((m: string | null) => {
+    location.hash = overviewHref(m)
+  }, [])
+
+  if (!live) return <Empty className="m-6">{scope.error ?? "Waiting for data…"}</Empty>
+  const f = { ...live, models: nonAdapterModels }
   const groups = f.groups ?? []
   const groupsOf = new Map<string, typeof groups>()
   for (const g of groups) {
@@ -61,6 +85,12 @@ export function Overview() {
   const somePower = f.cards.filter((c) => fin(c.power_w)).length
   const [cv, cu] = bytesParts(onCards)
   const [hv, hu] = bytesParts(hostBytes)
+  // (local) A fleet whose every model is `park: {ram: never}` never parks one, so its Parked tile
+  // would read 0 for good: that slot shows today's disk writes and the prefill the cache files saved.
+  const canPark = f.models.some((m) => (m.park?.ram ?? "allowed") !== "never")
+  const disk = f.disk && f.disk.total_bytes > 0 ? f.disk : null
+  const wr = writeStats(disk)
+  const [wv, wu] = bytesParts(wr.today)
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
@@ -73,27 +103,26 @@ export function Overview() {
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="VRAM in use" value={cv} unit={cu} detail={`${resident.length} of ${f.models.length} models · ${fBytes(vram)} in all`} />
         <Kpi label="Active requests" value={fNum(flight)} detail={waiting ? `${waiting} waiting` : "being served now"} />
-        <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
+        {canPark || !disk ? (
+          <Kpi label="Parked" value={fNum(parked.length)} detail={parked.length ? parked.map((m) => m.id).join(", ") : "none"} />
+        ) : (
+          <Kpi label="Disk writes today" value={wv} unit={wu}
+            detail={[wr.days > 1 ? `avg ${fBytes(wr.avg)}/day` : "", wr.saved !== null ? `${fDur(wr.saved)} prefill saved` : ""].filter(Boolean).join(" · ") || `${fBytes(disk.free_bytes)} free`} />
+        )}
         <Kpi label="Host memory in use" value={hv} unit={hu} detail={(fin(f.host?.budget_bytes) ? `of ${fBytes(f.host.budget_bytes)} allowed` : "") + (copies > 0 ? ` · ${fBytes(copies)} parked copies` : "")} />
         <Kpi label="Restores" value={fNum(returns)} detail={cold.length ? `${cold.length} not loaded` : "from parked to loaded"} />
         <Kpi label="Power draw" value={noPower ? "n/a" : power > 0 ? fNum(power) : "–"} unit={!noPower && power > 0 ? "W" : undefined}
           detail={noPower ? UNREPORTED : somePower < f.cards.length && somePower > 0 ? `across ${somePower} of ${f.cards.length} accelerators` : `across ${f.cards.length} accelerator${f.cards.length === 1 ? "" : "s"}`} />
       </div>
 
-      <div className="grid gap-3 xl:grid-cols-2">
-        {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} />)}
-      </div>
-
-      <Panel title="State over time" description="Each model's state across the time range">
-        <StateStrip models={f.models} data={scope.series} version={scope.version} range={range} />
-      </Panel>
-
       <Panel title="Models" flush>
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4">Model</TableHead>
+              <TableHead>On</TableHead>
               <TableHead>State</TableHead>
+              <TableHead>Action</TableHead>
               {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
               <TableHead>Accelerators</TableHead>
@@ -113,9 +142,11 @@ export function Overview() {
                     <i className="size-2 rounded-full" style={{ background: hueOf.get(m.id) }} />
                     {m.id}
                   </a>
-                  <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
+                  <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{(!m.off && m.error) || m.file}</div>
                 </TableCell>
+                <TableCell><ModelSwitch id={m.id} off={!!m.off} /></TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} /></TableCell>
+                <TableCell onClick={(e) => e.stopPropagation()}><ModelLoad id={m.id} state={m.state} doing={m.doing} off={!!m.off} size="xs" /></TableCell>
                 {hasGroups && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (
@@ -155,6 +186,37 @@ export function Overview() {
           </TableBody>
         </Table>
       </Panel>
+
+      <div className="flex items-center gap-2">
+        <span className="text-xs text-muted-foreground">Time range of the charts below</span>
+        <RangeToggle className="ml-auto" />
+      </div>
+
+      <div className="grid gap-3 xl:grid-cols-2">
+        {f.cards.map((c) => <CardPanel key={c.card} fleet={f} card={c.card} hueOf={hueOf} data={scope.series} version={scope.version} range={range} />)}
+      </div>
+
+      <QueuePanel
+        models={f.models}
+        modelStats={scope.modelStats}
+        modelStatsReceivedAt={scope.modelStatsReceivedAt}
+        hueOf={hueOf}
+        storagePrefix="radiance-fleet"
+      />
+
+      <FleetActivity
+        records={log.records}
+        total={log.total}
+        hasMore={log.hasMore}
+        loadingMore={log.loadingMore}
+        onLoadOlder={log.loadOlder}
+        models={stableModels}
+        hueOf={hueOf}
+        selectedModel={route.filterModel}
+        onSelectModel={onSelectModel}
+        storagePrefix="radiance-fleet"
+        forbidden={log.forbidden}
+      />
     </div>
   )
 }
@@ -186,6 +248,26 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
       </div>
     </Panel>
   )
+}
+
+/** (local) A local date as the ledger writes it (YYYY-MM-DD). */
+function dayKey(t: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0")
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`
+}
+const sumOf = (o: Record<string, number> | undefined) => Object.values(o ?? {}).reduce((a, b) => a + b, 0)
+
+/** (local) Today's writes, the mean of the last 7 days that have any (today included), and the
+ * prefill the cache files saved today (null when no model has a cost curve or nothing was reused). */
+function writeStats(d: FleetDisk | null) {
+  const w = d?.writes
+  const day = dayKey(new Date())
+  const today = sumOf(w?.days[day])
+  const keys = Object.keys(w?.days ?? {}).sort().slice(-7)
+  const avg = keys.length ? keys.reduce((a, k) => a + sumOf(w!.days[k]), 0) / keys.length : 0
+  const reused = Object.values(w?.reuse?.days[day] ?? {}).filter((r) => fin(r.saved_s))
+  const saved = reused.length ? reused.reduce((a, r) => a + (r.saved_s ?? 0), 0) : null
+  return { today, avg, days: keys.length, saved }
 }
 
 const UNREPORTED = "not available on Windows"
@@ -227,60 +309,4 @@ function Gauge({ label, value, none, data, k, max }: { label: string; value: str
   )
 }
 
-/** One row a model: its state as coloured runs along the window. */
-function StateStrip({ models, data, version, range }: { models: FleetModel[]; data: Series; version: number; range: number }) {
-  const rows = useMemo(() => {
-    const end = data.end, start = end - range, lo = data.firstAfter(start)
-    return models.map((m) => {
-      const col = data.col("s:" + m.id) ?? []
-      const runs: { a: number; b: number; s: string }[] = []
-      for (let i = lo; i < data.t.length; ++i) {
-        const v = col[i]
-        if (v == null) continue
-        const s = STATE_OF_CODE[v] ?? "cold"
-        const a = i === lo ? Math.max(start, data.t[i] - 1) : data.t[i - 1], b = data.t[i]
-        const last = runs[runs.length - 1]
-        if (last && last.s === s && a - last.b < 2.5) last.b = b
-        else runs.push({ a, b, s })
-      }
-      return { id: m.id, runs }
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models.map((m) => m.id).join("|"), data, version, range])
-  const end = data.end, start = end - range
-  const ticks = [0, 0.25, 0.5, 0.75, 1]
-  const seen = new Set(rows.flatMap((r) => r.runs.map((x) => x.s)))
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="grid grid-cols-[minmax(6rem,10rem)_1fr] items-center gap-x-3 gap-y-1.5">
-        {rows.map((r) => (
-          <div key={r.id} className="contents">
-            <a href={hrefOf(r.id)} className="truncate text-sm">{r.id}</a>
-            <div className="relative h-5 overflow-hidden rounded bg-muted/50">
-              {r.runs.map((x, i) => (
-                <Tooltip key={i}>
-                  <TooltipTrigger render={<div className="absolute inset-y-0" style={{ left: (100 * (x.a - start)) / range + "%", width: Math.max(0.3, (100 * (x.b - x.a)) / range) + "%", background: stateOf(x.s).tone, opacity: x.s === "cold" ? 0.35 : 0.9 }} />} />
-                  <TooltipContent>{stateOf(x.s).label} · {fClock(x.a, true)} to {fClock(x.b, true)} · {fDur(x.b - x.a)}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
-          </div>
-        ))}
-        <div />
-        <div className="num relative h-4 text-[11px] text-muted-foreground">
-          {ticks.map((p) => (
-            <span key={p} className={"absolute top-0 whitespace-nowrap" + (p === 0.25 || p === 0.75 ? " hidden lg:inline" : "")} style={p === 0 ? { left: 0 } : p === 1 ? { right: 0 } : { left: p * 100 + "%", transform: "translateX(-50%)" }}>
-              {end ? fClock(start + p * range, range <= 600) : ""}
-            </span>
-          ))}
-        </div>
-      </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        {["resident", "loading", "waiting", "parked", "cold", "failed"].filter((s) => seen.has(s)).map((s) => (
-          <span key={s} className="inline-flex items-center gap-1.5"><StateDot state={s} />{stateOf(s).label}</span>
-        ))}
-      </div>
-    </div>
-  )
-}
 export { Legend }

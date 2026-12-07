@@ -9,15 +9,15 @@ export const splitModel = (id: string): { base: string; adapter: string | null }
   return i < 0 ? { base: id, adapter: null } : { base: id.slice(0, i), adapter: id.slice(i + 1) }
 }
 export interface LoRAStat { name: string; requests: number; prompt_tokens: number; output_tokens: number; running: number }
-export interface FinishedRequest {
-  id: string; prompt: number; out: number; ctx: number
-  ttft: number | null; pf: number | null; tps: number | null; at: number; lora?: string
-}
+/** A finished request as /history sends it (Server::record; activity/records.ts reads it). */
+export type FinishedRequest = Record<string, unknown>
 export interface HistoryBody<Live> {
   keep_s: number
   t: number[]
   c: Columns
   requests?: FinishedRequest[]
+  oldest_n?: number
+  model_stats?: Record<string, Stats>
   live: Live | null
 }
 
@@ -33,6 +33,8 @@ export interface FleetModel {
   vram_bytes_by_card?: Record<string, number>
   host_bytes?: number; host_pinned_bytes?: number; drive_bytes?: number; last_restore_s?: number; load_s?: number
   doing?: string; waiting_for?: string; error?: string; warm?: boolean; in_place?: boolean
+  /** (local) Turned off with the dashboard's switch. */
+  off?: boolean
   park?: { ram?: string; restore?: string; vram?: string }
   capabilities?: Record<string, unknown>
   [k: string]: unknown
@@ -47,10 +49,27 @@ export interface FleetCard {
 }
 export interface Fleet {
   version: string; uptime_s: number
+  /** (local) Every model paused (POST /admin/pause): until a unix second, or null until resumed. */
+  paused?: { until: number | null } | null
   models: FleetModel[]; cards: FleetCard[]
   groups: { name: string; kind: string; members: string[] }[]
   host: { budget_bytes?: number; copies_bytes?: number; held_bytes?: number; disk_tier?: string }
   warm_up: { queued?: number; loading?: string | null; drive_only_bytes?: number }
+  /** (local) The drive that holds the fleet's files, rescanned at most once a minute; null when
+   * the server knows no directory of its own. Parts are the fleet's files on that drive. */
+  disk?: FleetDisk | null
+}
+export interface FleetDisk {
+  volume: string; total_bytes: number; free_bytes: number; scanned_at?: number
+  parts: { key: string; label: string; bytes: number; path?: string }[]
+  /** (local) The write ledger: bytes the fleet's own files wrote, by local day and source
+   * ("kvsnap:<model>", "history", "bodies"), the last 90 days; `total` covers every day kept. */
+  writes?: {
+    since?: string | null; days: Record<string, Record<string, number>>; total: Record<string, number>
+    /** (local) Prefill the prefix-cache files saved: tokens first taken from a file-restored entry,
+     * once per entry per load, and the time they would have taken (absent with no cost curve). */
+    reuse?: { days: Record<string, Record<string, { tokens: number; saved_s?: number }>>; total: Record<string, { tokens: number; saved_s?: number }> }
+  }
 }
 
 // What the page reads of each route's object. Every field read is declared here (the compiler
@@ -59,6 +78,12 @@ export interface Fleet {
 export interface RunningRequest {
   id: string | number; state: string; prompt: number; computed: number; cached: number; output: number
   max: number; age_s: number; tps: number; lora?: string
+  ctx: number; kv_tokens: number; priority: number
+  // Emitted only while they apply (dashboard.cpp): a tag given, a place in the queue, a hold, an admission need.
+  ttft_s?: number; prefill_s?: number; tag?: string; queue_pos?: number; wait?: string; held_s?: number; admit_tokens?: number
+  // (local) Only on a request that was preempted: times, tokens computed when last preempted, of those
+  // taken back from the prefix cache on re-admission (absent until then), tokens computed again in all.
+  preempts?: number; preempt_tokens?: number; resume_cached?: number; recomputed?: number
 }
 export interface DraftPosition { reached: number; rate: number }
 export interface ExpertTier { name: string; units: number; bytes: number }
@@ -71,7 +96,8 @@ export interface Stats {
   kv_bytes_used?: number; kv_bytes_total?: number
   // The pool in tokens: held now, what it holds at present, and the most it could hold if every block
   // of its carve (VRAM lent to the experts included) were the cache's.
-  kv_tokens_used?: number; kv_tokens_total?: number; kv_tokens_max?: number
+  kv_tokens_used?: number; kv_tokens_total?: number; kv_tokens_max?: number; kv_tokens_cached?: number; now_ms: number
+  queue?: { kv_reserve: number; backfill_ms: number }
   // The step running now (0 prefill, 1 decode, 2 mixed; -1 none) and its age in seconds.
   step_open_phase?: number; step_open_s?: number
   prefix_hit_rate?: number; prefill_tps?: number; decode_tps?: number

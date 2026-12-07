@@ -10,9 +10,11 @@ import { splitModel } from "@/lib/api"
 import { DASH, bytesParts, fBytes, fDur, fNum, fPct, fRate, fSig, fin } from "@/lib/format"
 import type { Scope, Series } from "@/lib/store"
 import { useRange } from "@/lib/ui"
+import { RangeToggle } from "@/components/range"
 import { cn } from "@/lib/utils"
+import type { Kind } from "@/lib/model-kind"
 
-export type Kind = "chat" | "embed" | "gen"
+export type { Kind }
 const fMs = (v: number) => (v >= 100 ? v.toFixed(0) : v.toFixed(2)) + " ms"
 const fPc = (v: number) => fPct(v, v >= 0.9995 ? 0 : 1) + "%"
 const fTps = (v: number) => (v === 0 ? "0" : fSig(v))
@@ -231,8 +233,11 @@ export function Performance({ scope, kind, slots, noun, model, cards }: { scope:
           })}
         </div>
         <div className="flex flex-col gap-2 p-4">
-          {metric.lines.length > 1 && <Legend lines={metric.lines} />}
-          {shownOverlay && <Legend lines={shownOverlay.lines} />}
+          <div className="flex flex-wrap items-center gap-2">
+            {metric.lines.length > 1 && <Legend lines={metric.lines} />}
+            {shownOverlay && <Legend lines={shownOverlay.lines} />}
+            <RangeToggle className="ml-auto" />
+          </div>
           <Chart key={metric.id} data={h} version={scope.version} lines={metric.lines} range={range} fmt={metric.fmt} height={300}
             stack={metric.stack} max={metric.max} tight={metric.tight} integer={metric.integer} bytes={metric.bytes} join={metric.join} joinGap={metric.joinGap}
             overlay={shownOverlay} bands={encSpans?.length ? encSpans : undefined} />

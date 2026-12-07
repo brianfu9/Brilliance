@@ -567,16 +567,14 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)
-    /* Brilliance: ON WINDOWS, NEVER ON A GPU (by decision, as revised on
-     * 2026-11-16: "approve rad convert with no GPU use"). Under the previous Windows port a 473 GiB
-     * conversion hard-locked the machine twice (2026-10-22), and what froze it was never shown;
-     * conversion is allowed back on the condition that it touches no card. So before anything can
-     * start HIP: every device is hidden from the HIP runtime (HIP_VISIBLE_DEVICES=-1, read when it
-     * initialises), backend selection is told to take the host backend without asking HIP at all,
-     * and --gpus is refused below. The quantisers then run on the host, which writes the same bytes
-     * (--gpus' own help says so). */
-    _putenv_s("HIP_VISIBLE_DEVICES", "-1");
-    dev_host_only();
+    /* Brilliance: ON WINDOWS, default to host-only conversion (see PREVIEW.md). Set
+     * BRILLIANCE_CONVERT_ALLOW_GPU=1 to opt in to --gpus on Windows. */
+    const char* allow_gpu_env = std::getenv("BRILLIANCE_CONVERT_ALLOW_GPU");
+    const bool allow_win_gpu = allow_gpu_env && std::strcmp(allow_gpu_env, "1") == 0;
+    if (!allow_win_gpu) {
+        _putenv_s("HIP_VISIBLE_DEVICES", "-1");
+        dev_host_only();
+    }
 #endif
     std::string in, out, arch_override, home = rad_home(), tokjson, imat_path, draft_dir, chat_tmpl;
     std::string tokjson2, config_dir;
@@ -702,14 +700,15 @@ int main(int argc, char** argv) {
             large_f32_bytes = num("--large-f32-bytes", 1, INT64_MAX);
         else if (a == "--gpus") {
 #if defined(_WIN32)
-            /* Brilliance: no conversion on a card on Windows (main's note). */
-            RAD_ERR("--gpus: rad-convert uses no GPU on Windows (by design, PREVIEW.md); the "
-                    "quantisers run on the host and write the same bytes");
-            return 2;
-#else
+            if (!allow_win_gpu) {
+                /* Brilliance: no conversion on a card on Windows (main's note). */
+                RAD_ERR("--gpus: rad-convert uses no GPU on Windows (by design, PREVIEW.md); set "
+                        "BRILLIANCE_CONVERT_ALLOW_GPU=1 to opt in, or omit --gpus for host");
+                return 2;
+            }
+#endif
             for (const std::string& d : rad_split_list(next("--gpus")))
                 gpus.push_back((int)rad_flag_int("rad-convert", "--gpus", d.c_str(), 0, 1023));
-#endif
         }
         else if (a == "--gpu-workers") gpu_workers = (int)num("--gpu-workers", 1, 1023);
         else if (a == "--kv-cache-dtype") {

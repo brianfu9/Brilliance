@@ -621,7 +621,8 @@ private:
     /* 1 when `want` left, 0 when less could leave (nothing more to page out), -1 when the model
      * should unload instead (a park would cost more than its reload) or the park failed. */
     int    park(Model& m, const std::map<int, int64_t>& want, const std::string& why, int64_t drain_ms = -1);
-    void   reclaim_flex(const Model& m, const std::map<int, int64_t>& need);
+    void   reclaim_flex(const Model& m, const std::map<int, int64_t>& need,
+                        const std::set<size_t>& skip = {});
     /* Host room for `need` bytes: kept copies go, then parked copies already on disk. With `force`
      * (a load about to pin its pools), parked copies not yet on disk are written there at once,
      * or their models unload without a disk tier. */
@@ -1437,7 +1438,8 @@ void Fleet::refresh_out(Model& m) {
  * goes first, whatever its priority: it grew into memory nobody held, and giving it back is an
  * address change for each unit (§6.7). Then the caches' flex of models of no higher priority, as
  * §6.4 orders it. */
-void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
+void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need,
+                         const std::set<size_t>& skip) {
     constexpr int     kMaxRounds = 4;
     constexpr int64_t kRetryPad  = 32 * kMiB;
     auto short_by = [&] {
@@ -1459,8 +1461,9 @@ void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
         for (int pass = 0; pass < 2 && sh > 0; ++pass) {
             const bool experts = pass == 0;
             std::vector<Model*> c;
-            for (auto& mp : models_) {
-                Model& o = *mp;
+            for (size_t i = 0; i < models_.size(); ++i) {
+                if (skip.count(i)) continue;
+                Model& o = *models_[i];
                 if (&o == &m || o.op.load() != kIdle || !o.engine || o.parked || !o.resident) continue;
                 if (experts ? o.engine->expert_flex_bytes() <= 0
                             : o.entry.priority > m.entry.priority || o.engine->flex_bytes() <= 0)
@@ -1516,7 +1519,6 @@ void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
  * each only as much as is still missing (docs/MULTIMODEL.md §7: partial parking). */
 int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* why) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
-    reclaim_flex(m, need);
     std::vector<int> cards;
     int64_t worst = 0;
     for (auto& [c, n] : need) { cards.push_back(c); worst = std::max(worst, n); }
@@ -1545,6 +1547,63 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
                 *why = models_[v]->entry.name + " is in use and shares an exclusive group with it";
                 return RAD_E_NOMEM;
             }
+    /* (local) Guard flex reclamation with a feasibility projection so an infeasible or blocked
+     * load does not shrink a staying resident's KV cache for nothing, and skip forced victims
+     * that are about to be evicted anyway. */
+    if (!shortfall().empty()) {
+        std::vector<Resident> res = residents(&m);
+        keep_partners(m, &res);
+        if (warm)
+            for (Resident& r : res)
+                for (size_t id : unit_ids(r))
+                    if (!models_[id]->warm.load()) r.keep = true;
+        std::vector<FlexOffer> offers;
+        for (size_t i = 0; i < models_.size(); ++i) {
+            const Model& o = *models_[i];
+            if (&o == &m || o.op.load() != kIdle || !o.engine || o.parked || !o.resident) continue;
+            /* Engine::flex_bytes() already includes expert_flex_bytes(). */
+            const int64_t bytes = o.entry.priority <= m.entry.priority
+                                      ? o.engine->flex_bytes()
+                                      : o.engine->expert_flex_bytes();
+            if (bytes > 0) offers.push_back({ i, o.cards, bytes });
+        }
+        RoomPlan plan;
+        std::string w;
+        if (!plan_room(rooms_with_staying_flex(rooms(), res, forced, m.entry.priority, offers),
+                       res, (int)cards.size(), worst, m.entry.priority, forced, {}, &cards,
+                       &plan, &w, &need, m.entry.preempts)) {
+            std::string staying;
+            for (const Resident& r : res)
+                if (r.pin || r.keep || r.priority > m.entry.priority) {
+                    staying += (staying.empty() ? "" : ", ") + models_[r.id]->entry.name;
+                    /* Brilliance: say why, so the refused caller knows what ends it. */
+                    if (models_[r.id]->held.load()) staying += " (held by an admin load until it is unloaded)";
+                }
+            if (!staying.empty()) {
+                *why = "it needs " + std::to_string((worst + kMiB - 1) / kMiB) + " MiB on card(s) " +
+                       cards_str(cards) + " and that much cannot be made free there; staying: " + staying;
+                return RAD_E_NOMEM;
+            }
+        } else {
+            auto is_forced = [&](const Resident& r) {
+                for (size_t id : unit_ids(r))
+                    if (std::find(forced.begin(), forced.end(), id) != forced.end()) return true;
+                return false;
+            };
+            std::set<size_t> skip;
+            for (const Resident& r : res)
+                if (is_forced(r))
+                    for (size_t id : unit_ids(r)) skip.insert(id);
+            bool covered_by_forced = true;
+            for (const auto& [c, n] : need) {
+                int64_t avail = room_on(c);
+                for (const Resident& r : res)
+                    if (is_forced(r)) avail += r.gives(c);
+                if (avail < n) { covered_by_forced = false; break; }
+            }
+            if (!covered_by_forced) reclaim_flex(m, need, skip);
+        }
+    }
     bool emptying = false;
     for (int attempt = 0; attempt < 6; ++attempt) {
         std::map<int, int64_t> sh = shortfall();

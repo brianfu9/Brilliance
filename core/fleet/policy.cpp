@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <tuple>
 
 namespace rad::fleet {
@@ -173,6 +174,43 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
            " bytes even after every model allowed to leave has left";
     if (!blocking.empty()) *why += "; staying: #" + blocking;
     return false;
+}
+
+std::vector<CardRoom> rooms_with_staying_flex(const std::vector<CardRoom>& cards,
+                                              const std::vector<Resident>& residents,
+                                              const std::vector<size_t>& forced,
+                                              int priority,
+                                              const std::vector<FlexOffer>& offers) {
+    std::vector<CardRoom> out = cards;
+    auto named = [&](size_t id) {
+        return std::find(forced.begin(), forced.end(), id) != forced.end();
+    };
+    auto is_forced = [&](const Resident& r) {
+        return r.members.empty() ? named(r.id)
+                                 : std::any_of(r.members.begin(), r.members.end(), named);
+    };
+    std::set<size_t> staying;
+    for (const Resident& r : residents) {
+        if (is_forced(r)) continue;
+        if (!(r.pin || r.keep || r.priority > priority)) continue;
+        if (r.members.empty()) {
+            staying.insert(r.id);
+        } else {
+            for (size_t id : r.members) staying.insert(id);
+        }
+    }
+    for (const FlexOffer& o : offers) {
+        if (o.bytes <= 0 || !staying.count(o.id)) continue;
+        for (int c : o.cards) {
+            for (CardRoom& cr : out) {
+                if (cr.card == c) {
+                    cr.free += o.bytes;
+                    break;
+                }
+            }
+        }
+    }
+    return out;
 }
 
 void merge_together(std::vector<Resident>* v, const std::vector<size_t>& at) {

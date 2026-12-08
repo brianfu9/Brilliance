@@ -1563,4 +1563,128 @@ TEST(flex_wait_handles_settle_jitter_stall_and_multicard) {
     }
 }
 
+/* (local) Staying-flex projection gates Fleet::reclaim_flex() (core/fleet/policy.h). */
+TEST(staying_flex_projection_gates_reclaim) {
+    constexpr int64_t G = (int64_t)1 << 30;
+    const std::vector<int> fixed = { 0 };
+
+    /* 1. Coexistence passes: qwen3-asr (4 GiB) beside busy qwen4-35b (keep=true, 6 GiB flex). */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G } };
+        fleet::Resident qwen;
+        qwen.id = 0; qwen.cards = { 0 }; qwen.charge = 24 * G; qwen.priority = 10; qwen.keep = true;
+        const std::vector<fleet::Resident> res = { qwen };
+        const std::vector<fleet::FlexOffer> offers = { { 0, { 0 }, 6 * G } };
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, {}, 10, offers);
+        CHECK_EQ(proj[0].free, 7 * G);
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(fleet::plan_room(proj, res, 1, 4 * G, 10, {}, {}, &fixed, &plan, &why));
+        CHECK(plan.victims.empty());
+    }
+
+    /* 2. Infeasible non-exclusive load fails: 12 GiB load cannot fit even with 6 GiB flex. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G } };
+        fleet::Resident qwen;
+        qwen.id = 0; qwen.cards = { 0 }; qwen.charge = 24 * G; qwen.priority = 10; qwen.keep = true;
+        const std::vector<fleet::Resident> res = { qwen };
+        const std::vector<fleet::FlexOffer> offers = { { 0, { 0 }, 6 * G } };
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, {}, 10, offers);
+        CHECK_EQ(proj[0].free, 7 * G);
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(!fleet::plan_room(proj, res, 1, 12 * G, 10, {}, {}, &fixed, &plan, &why));
+    }
+
+    /* 3. Blocked exclusive partner fails (swap-hold): forced victim is kept and not preemptable. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G } };
+        fleet::Resident partner;
+        partner.id = 0; partner.cards = { 0 }; partner.charge = 20 * G;
+        partner.priority = 10; partner.keep = true;
+        const std::vector<fleet::Resident> res = { partner };
+        const std::vector<size_t> forced = { 0 };
+        const std::vector<fleet::FlexOffer> offers = { { 0, { 0 }, 6 * G } };
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, forced, 10, offers);
+        /* Forced resident's flex is NOT added to projected free room. */
+        CHECK_EQ(proj[0].free, 1 * G);
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(!fleet::plan_room(proj, res, 1, 12 * G, 10, forced, {}, &fixed, &plan, &why,
+                               nullptr, /*requester_preempts=*/false));
+    }
+
+    /* 4. Preemptable exclusive partner passes: no double-counting of forced victim's flex. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G } };
+        fleet::Resident partner;
+        partner.id = 0; partner.cards = { 0 }; partner.charge = 20 * G;
+        partner.priority = 5; partner.keep = true;
+        const std::vector<fleet::Resident> res = { partner };
+        const std::vector<size_t> forced = { 0 };
+        const std::vector<fleet::FlexOffer> offers = { { 0, { 0 }, 6 * G } };
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, forced, 10, offers);
+        /* Forced resident's flex is excluded from proj so plan_room does not double-count it. */
+        CHECK_EQ(proj[0].free, 1 * G);
+        fleet::RoomPlan plan;
+        std::string why;
+        /* 1 + 20 = 21 GiB fits a 20 GiB load, but NOT a 25 GiB load (would pass if 6 GiB double-counted). */
+        CHECK(fleet::plan_room(proj, res, 1, 20 * G, 10, forced, {}, &fixed, &plan, &why,
+                               nullptr, /*requester_preempts=*/true));
+        CHECK_EQ(plan.victims.size(), (size_t)1);
+        CHECK_EQ(plan.victims[0], (size_t)0);
+        CHECK(!fleet::plan_room(proj, res, 1, 25 * G, 10, forced, {}, &fixed, &plan, &why,
+                                nullptr, /*requester_preempts=*/true));
+    }
+
+    /* 5. Higher-priority staying resident offers only expert_flex_bytes() (not KV flex). */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G } };
+        fleet::Resident high;
+        high.id = 0; high.cards = { 0 }; high.charge = 20 * G; high.priority = 20;
+        const std::vector<fleet::Resident> res = { high };
+        /* Caller passes only expert_flex_bytes() (2 GiB) because high.priority > requester (10). */
+        const std::vector<fleet::FlexOffer> offers = { { 0, { 0 }, 2 * G } };
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, {}, 10, offers);
+        CHECK_EQ(proj[0].free, 3 * G);
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(fleet::plan_room(proj, res, 1, 3 * G, 10, {}, {}, &fixed, &plan, &why));
+        CHECK(!fleet::plan_room(proj, res, 1, 4 * G, 10, {}, {}, &fixed, &plan, &why));
+    }
+
+    /* 6. Multi-card together unit: each member adds only to its own card, and neither adds if
+     * either member is in forced. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1 * G }, { 1, 2 * G } };
+        fleet::Resident m1;
+        m1.id = 1; m1.cards = { 0 }; m1.charge = 10 * G; m1.priority = 10; m1.keep = true;
+        fleet::Resident m2;
+        m2.id = 2; m2.cards = { 1 }; m2.charge = 10 * G; m2.priority = 10;
+        std::vector<fleet::Resident> res = { m1, m2 };
+        fleet::merge_together(&res, { 0, 1 });
+        REQUIRE_EQ(res.size(), (size_t)1);
+        const std::vector<fleet::FlexOffer> offers = {
+            { 1, { 0 }, 3 * G },
+            { 2, { 1 }, 5 * G },
+        };
+        /* Not forced: m1 adds 3 GiB only to card 0; m2 adds 5 GiB only to card 1. */
+        const std::vector<fleet::CardRoom> proj =
+            fleet::rooms_with_staying_flex(cards, res, {}, 10, offers);
+        CHECK_EQ(proj[0].free, 4 * G);
+        CHECK_EQ(proj[1].free, 7 * G);
+        /* Either member in forced (here m2): whole together unit is forced, so neither adds. */
+        const std::vector<fleet::CardRoom> proj_forced =
+            fleet::rooms_with_staying_flex(cards, res, { 2 }, 10, offers);
+        CHECK_EQ(proj_forced[0].free, 1 * G);
+        CHECK_EQ(proj_forced[1].free, 2 * G);
+    }
+}
+
 RAD_TEST_MAIN()

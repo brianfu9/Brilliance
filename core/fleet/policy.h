@@ -72,6 +72,21 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
                std::string* why, const std::map<int, int64_t>* need_on = nullptr,
                bool requester_preempts = false);
 
+/* (local) Flex bytes a staying resident can release on its cards without leaving. */
+struct FlexOffer {
+    size_t           id = 0;
+    std::vector<int> cards;
+    int64_t          bytes = 0;
+};
+
+/* (local) Project card free room after staying residents (not in `forced`, and pinned, kept, or
+ * higher priority than `priority`) release their flex offers. */
+std::vector<CardRoom> rooms_with_staying_flex(const std::vector<CardRoom>& cards,
+                                              const std::vector<Resident>& residents,
+                                              const std::vector<size_t>& forced,
+                                              int priority,
+                                              const std::vector<FlexOffer>& offers);
+
 /* (local) The units of a together group leave as one (docs/MULTIMODEL.md §8.5): the residents at
  * `at` (indices into *v, ascending, two or more) are taken out of *v and one Resident that stands
  * for all of them goes at the end. It has the first one's id, every member's bytes on each card,

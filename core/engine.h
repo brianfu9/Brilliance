@@ -206,6 +206,8 @@ public:
     int64_t expert_flex_wanted() const { return xflex_want_.load(std::memory_order_acquire); }
     /* True once serve() has attached to its front (or listens): the model takes requests. */
     bool serving() const { return serving_.load(std::memory_order_acquire); }
+    /* (local) Whether this load put the n-gram table in the OS file cache; fixed once serving(). */
+    bool ngram_warmed() const { return ngram_warmed_; }
 
     /* --debug-graph and friends: print everything declare and plan learned, without serving. A
      * first-class mode rather than a verbose-flag side effect, so what runs is always visible. */
@@ -683,6 +685,7 @@ private:
      * ngram_warm_plan (format/table_warm.h) says so. Logs what it read and how long it took, or why
      * it skipped; a failed read is a warning and the load goes on. */
     void warm_ngram_table(const std::vector<std::pair<int64_t, int64_t>>& ranges, bool own_file);
+    bool ngram_warmed_ = false;   /* (local) it read the whole table in this load */
     /* --expert-profile: the decode ranking loaded once, before any rank declares, handed to the
      * plugin (rad_expert_profile) and to every rank's planner in place of the container's
      * activation profile. */

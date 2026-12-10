@@ -12,15 +12,22 @@
  *     memory unreadable, it skips;
  *   - the ranks' ranges are read once: every rank publishes the same table.
  *
- * Host only: no card, no model, no file is read. */
+ *
+ * (local) And the view that keeps those pages across an unload (format/container_keep.h), on a small
+ * file: what it holds, when it is stale, and that a held file can still be replaced.
+ *
+ * Host only: no card, no model. */
 #include "rad_test.h"
 #include "rad_core.h"
 #include "fleet/config.h"
+#include "format/container_keep.h"
 #include "format/radfile.h"
 #include "format/table_warm.h"
 
 #include <cstdio>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 
 #include <string>
 #include <utility>
@@ -282,3 +289,60 @@ TEST(each_mode_reads_the_whole_range_once) {
 }
 
 RAD_TEST_MAIN()
+
+/* ---- (local) the view kept while the model is cold --------------------------------------- */
+
+#if defined(_WIN32)
+TEST(a_kept_container_is_held_until_released_and_goes_stale_when_replaced) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "rad_container_keep_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    REQUIRE(fs::create_directories(dir));
+    const std::string a = (dir / "a.rad").string(), old = (dir / "old.rad").string(),
+                      b = (dir / "b.rad").string();
+    auto write = [](const std::string& p, char c, size_t n) {
+        std::ofstream(p, std::ios::binary) << std::string(n, c);
+    };
+    write(a, 'a', 100000);
+    write(b, 'b', 100000);
+
+    ContainerKeep k;
+    CHECK(!k.held());
+    CHECK(!k.stale(a));                       /* nothing held, nothing stale */
+    CHECK(!k.hold((dir / "none.rad").string()));
+    CHECK(!k.held());
+    REQUIRE(k.hold(a));
+    CHECK(k.hold(a));                         /* held already */
+    CHECK_EQ(k.path(), a);
+    CHECK(!k.stale(a));
+    CHECK(k.stale(b));                        /* the model names another file now */
+
+    /* The documented way to replace it: the old file away, the new one in its place. */
+    fs::rename(a, old, ec);
+    CHECK(!ec);
+    CHECK(k.stale(a));                        /* no file there */
+    fs::rename(b, a, ec);
+    CHECK(!ec);
+    CHECK(k.stale(a));                        /* another file there, of the same size */
+    k.release();
+    CHECK(!k.held());
+    CHECK(!k.stale(a));
+    REQUIRE(k.hold(a));
+    CHECK(!k.stale(a));
+
+    /* A write in place is not refused, and shows. */
+    {
+        std::fstream f(a, std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(f.good());
+        f.seekp(0, std::ios::end);
+        f << 'x';
+        f.flush();
+        CHECK(f.good());
+    }
+    CHECK(k.stale(a));
+    k.release();
+    fs::remove_all(dir, ec);
+    CHECK(!ec);
+}
+#endif

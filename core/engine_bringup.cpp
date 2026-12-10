@@ -5806,6 +5806,7 @@ void Engine::warm_ngram_table(const std::vector<std::pair<int64_t, int64_t>>& ra
                                              humanb(f.table_bytes).c_str(), why.c_str()));
         return;
     }
+    ngram_warmed_ = true;
     RAD_INFO("placement: --ngram-warm: n-gram table read into the OS file cache, %s in %.1f s "
              "(%.2f GB/s); not locked or pinned, so memory pressure can give it back to the drive",
              humanb(bytes).c_str(), secs, (double)bytes / (secs > 0 ? secs : 1) / 1e9);

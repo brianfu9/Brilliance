@@ -4,6 +4,7 @@
 #include "fleet/policy.h"
 #include "engine.h"
 #include "engine_hostmem.h"
+#include "format/container_keep.h"
 #include "hf_model.h"
 #include "rad_internal.h"
 #include "server/front.h"
@@ -24,6 +25,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <set>
 #include <condition_variable>
@@ -524,6 +526,9 @@ private:
         /* Seconds its last page-in took: with what a park would write, a model whose way out and
          * back costs more than loading it again unloads instead of parking (Fleet::park). */
         double      trip_s = 0;
+        /* (local) A view of its container, so the n-gram table the load cached outlives an unload
+         * (format/container_keep.h). Its worker's, or the fleet thread's with that worker joined. */
+        ContainerKeep keep;
         /* memory.disk-tier: the background write of its parked host copies (dev_page_spill). */
         std::thread spill;
         std::shared_ptr<std::atomic<bool>> spill_abort, spill_done;
@@ -567,6 +572,7 @@ private:
     json   disk_status();
     /* (local) Scheduler thread: turn one model off (unpin, unload, refuse) or on. "" or why not. */
     std::string switch_off(Model& m, bool force = false);
+    void drop_keep(Model& m, const char* why);   /* (local) lets go of Model::keep, if held */
     /* (local) Why an admin route may not send `m` away: a background job runs, or it `preempts` and has
      * a request open or queued. Empty: it may go. ?force=1 skips the check. */
     std::string admin_refusal(const Model& m);
@@ -953,7 +959,15 @@ std::string Fleet::switch_off(Model& m, bool force) {
         int expect = kIdle;
         if (!m.op.compare_exchange_strong(expect, kUnload)) return "busy";
         unload(m, fc_.drain_timeout_ms, m.paused.load() ? "paused" : "turned off with the dashboard's switch");
+        if (!m.paused.load()) drop_keep(m, "turned off");
         m.op.store(kIdle);
+    } else if (!m.paused.load()) {
+        /* (local) A load that has made no engine yet owns the view: it stays then. */
+        int expect = kIdle;
+        if (m.op.compare_exchange_strong(expect, kUnload)) {
+            drop_keep(m, "turned off");
+            m.op.store(kIdle);
+        }
     }
     front_.fail(m.entry.name, off_why(m.entry.name), 15000);
     return "";
@@ -2026,6 +2040,13 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     return true;
 }
 
+/* (local) */
+void Fleet::drop_keep(Model& m, const char* why) {
+    if (!m.keep.held()) return;
+    m.keep.release();
+    RAD_INFO("model %s: let go of the view of its container: %s", m.entry.name.c_str(), why);
+}
+
 void Fleet::join_spill(Model& m) {
     if (!m.spill.joinable()) return;
     if (m.spill_abort) m.spill_abort->store(true);
@@ -2662,6 +2683,7 @@ void Fleet::load_op(Model& m) {
         fail(m, "its repository could not be fetched (see the log)");
         return;
     }
+    if (m.keep.stale(cfg.model)) drop_keep(m, "the file changed");
     const InFlight in_flight(loads_in_flight_);
     settle_flex();
     { std::lock_guard<std::mutex> lk(flex_mu_); }   /* a growth already decided lands first */
@@ -2873,6 +2895,17 @@ void Fleet::load_op(Model& m) {
         front_.detach(name, 0);
         fail(m, "it stopped before it served (see the log)");
         return;
+    }
+    /* (local) While the engine's own view is alive, so that this one drops nothing. */
+    if (raw->ngram_warmed() && !m.keep.held()) {
+        if (m.keep.hold(cfg.model))
+            RAD_INFO("model %s: keeps a view of its container, so its cached n-gram table outlives an "
+                     "unload", name.c_str());
+#if defined(_WIN32)
+        else
+            RAD_WARN("model %s: could not keep a view of %s (%s); its next load reads the n-gram table "
+                     "from the drive again", name.c_str(), cfg.model.c_str(), std::strerror(errno));
+#endif
     }
     /* What it holds on each card: everything its engine allocated, never below the grant. */
     int64_t charge = 0;
@@ -3261,6 +3294,7 @@ std::string Fleet::reload(bool warm_only, json* report) {
         if (std::find(keep.begin(), keep.end(), m.entry.name) != keep.end()) { ++i; continue; }
         if (!unload(m, fc_.drain_timeout_ms, "removed from the file"))
             return "model " + m.entry.name + ": device fence prevents removal";
+        drop_keep(m, "removed");
         front_.remove(m.entry.name);
         history_.forget(m.entry.name);
         RAD_INFO("model %s: removed", m.entry.name.c_str());
@@ -3322,6 +3356,11 @@ std::string Fleet::reload(bool warm_only, json* report) {
             std::lock_guard<std::mutex> lk(mu_);
             m->claim = 0;
         }
+        /* (local) Also with nothing changed in the file of models: a container renamed away keeps its
+         * disk space while a view of it is held. */
+        if (!e.cfg.ngram_warm) drop_keep(*m, "ngram-warm is off");
+        else if (m->entry.cfg.model != e.cfg.model || m->keep.stale(std::string(m->keep.path())))
+            drop_keep(*m, "the file changed");
         {
             std::lock_guard<std::mutex> lk(mu_);
             m->entry = e;
@@ -4279,6 +4318,7 @@ void Fleet::stop_all() {
         sl::Step st("model." + m->entry.name + ".teardown", sl::bound::kTeardown);
         m->engine.reset();
     }
+    for (auto& m : models_) m->keep.release();
     sl::Step st("fleet.sweep_buffers", sl::bound::kRelease);
     sweep_buffers_keep(false);
 }

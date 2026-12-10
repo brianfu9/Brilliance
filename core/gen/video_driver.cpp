@@ -203,6 +203,8 @@ int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64
         has_lat ? max_af * 4 : 0,                        /* R_AMASK */
         has_lat ? max_geiru * 4 : 0,                     /* R_GEIRU_TEFF */
         has_lat ? max_geiru * 4 : 0,                     /* R_GEIRU_MD */
+        has_lat ? 5 * 4 : 0,                             /* R_KS_SPANS */
+        has_lat ? 4 : 0,                                 /* R_KS_BAL */
     };
     return carve_regions(want, bytes, n);
 }
@@ -701,6 +703,9 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
         gi.context_noise_fade = r.context_noise_fade;
         gi.context_noise_skip_first = r.context_noise_skip_first ? 1 : 0;
         gi.keystone_placement = r.keystone_placement;
+        gi.keystone_balance = r.keystone_balance;
+        gi.keystone_block_mask = r.keystone_block_mask;
+        gi.keystone_take_from = r.keystone_take_from;
         j.geiru_in = gi;
         if (!rad_h3::compute_geiru_plan(gi, &j.geiru_plan, &gerr)) return no(gerr);
         /* The step's modulation table: the base cells, then one a held mask level. */
@@ -940,9 +945,9 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         V.guidance = dptr<float>(ri, R_GUIDE);
         V.has_image = !j.req->image.empty();
         V.decoder = j.req->decoder;
-        /* Geiru: bit 0 the previous clip's video held, 1 its soundtrack, 3 the keystone lock,
-         * 4 the keystone covers a held latent (kept and put back), 6 the latent saved. Bit 2 (the
-         * keystone attention's) stays 0 in this build, as do the keystone attention fields. */
+        /* Geiru: bit 0 the previous clip's video held, 1 its soundtrack, 2 keystone attention
+         * (set in build_step when active), 3 the keystone lock, 4 the keystone covers a held
+         * latent (kept and put back), 6 the latent saved. */
         if (j.has_prev_latent || j.has_keystone_latent || j.save_latent) {
             const rad_h3::H3GeiruPlan& gp = j.geiru_plan;
             int32_t gflags = 0;
@@ -1280,7 +1285,7 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
      * step's sigmas. */
     const bool geiru_active = !small && (j.has_prev_latent || j.has_keystone_latent);
     rad_h3::H3GeiruModLayout mlay;
-    bool have_vmask = false, have_amask = false;
+    bool have_vmask = false, have_amask = false, have_ks_attn = false;
     if (geiru_active) {
         const rad_h3::H3GeiruPlan& gp = j.geiru_plan;
         if (!gp.vmask.empty()) {
@@ -1298,6 +1303,18 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
         const int32_t video_rows = (int32_t)(g.lat_frames * j.ppf);
         const int32_t video_start = (int32_t)rows - video_rows;
         const int32_t audio_start = video_start - audio_rows;
+        if (gp.keystone_attn_active) {
+            int32_t* sp = hptr<int32_t>(R_KS_SPANS);
+            sp[0] = video_start + gp.keystone_ki_lo * j.ppf;
+            sp[1] = video_start + gp.keystone_ki_hi * j.ppf;
+            sp[2] = video_start + gp.keystone_ci_lo * j.ppf;
+            sp[3] = video_start + gp.keystone_ci_hi * j.ppf;
+            sp[4] = gp.keystone_take_from;
+            reg_[R_KS_SPANS].used = 5 * 4;
+            *hptr<float>(R_KS_BAL) = gp.keystone_balance;
+            reg_[R_KS_BAL].used = 4;
+            have_ks_attn = true;
+        }
         std::vector<int32_t> base_bound, base_col;
         int32_t n_base_cells = 0;
         if (pack) {
@@ -1357,6 +1374,18 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
             V.geiru_n_mod_segs = (int32_t)mlay.col.size();
             V.geiru_teff_d = dptr<float>(ri, R_GEIRU_TEFF);
             V.geiru_md_d = dptr<int32_t>(ri, R_GEIRU_MD);
+        }
+        if (have_ks_attn) {
+            const rad_h3::H3GeiruPlan& gp = j.geiru_plan;
+            V.geiru_flags |= 4;
+            V.keystone_block_mask = gp.keystone_block_mask;
+            V.keystone_spans_d = dptr<int32_t>(ri, R_KS_SPANS);
+            V.keystone_bal_d = dptr<float>(ri, R_KS_BAL);
+            V.keystone_ki_start = gp.keystone_ki_lo;
+            V.keystone_ki_len = gp.keystone_ki_hi - gp.keystone_ki_lo;
+            V.keystone_ci_start = gp.keystone_ci_lo;
+            V.keystone_ci_len = gp.keystone_ci_hi - gp.keystone_ci_lo;
+            V.keystone_balance = gp.keystone_balance;
         }
     }
     pass_.kind = RAD_GEN_PASS_VSTEP;

@@ -331,6 +331,90 @@ bool parse_keystone_placement(const char* s, int32_t* out_place) {
     return false;
 }
 
+bool parse_keystone_blocks(const char* s, uint64_t* out_mask) {
+    if (!out_mask) return false;
+    if (!s || !*s) {
+        *out_mask = kGeiruLightingBlockMask;
+        return true;
+    }
+    const std::string v = lower_ascii(trim_ascii(s));
+    if (v.empty() || v == "lighting blocks" || v == "lighting_blocks" || v == "lighting") {
+        *out_mask = kGeiruLightingBlockMask;
+        return true;
+    }
+    if (v == "all") {
+        *out_mask = kGeiruAllBlockMask;
+        return true;
+    }
+    if (v == "none" || v == "off") {
+        *out_mask = 0;
+        return true;
+    }
+    /* Collapse whitespace around hyphens so "31 - 33 , 36-44, 47" parses as Geiru's parse_blocks. */
+    std::string norm;
+    norm.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '-') {
+            while (!norm.empty() && (norm.back() == ' ' || norm.back() == '\t')) norm.pop_back();
+            norm.push_back('-');
+            while (i + 1 < v.size() && (v[i + 1] == ' ' || v[i + 1] == '\t')) ++i;
+        } else {
+            norm.push_back(v[i]);
+        }
+    }
+    uint64_t mask = 0;
+    size_t i = 0;
+    while (i < norm.size()) {
+        while (i < norm.size() && (norm[i] == ',' || norm[i] == ';' ||
+                                   norm[i] == ' ' || norm[i] == '\t' ||
+                                   norm[i] == '\r' || norm[i] == '\n'))
+            ++i;
+        if (i >= norm.size()) break;
+        size_t j = i;
+        while (j < norm.size() && norm[j] != ',' && norm[j] != ';' &&
+               norm[j] != ' ' && norm[j] != '\t' && norm[j] != '\r' && norm[j] != '\n')
+            ++j;
+        const std::string part = norm.substr(i, j - i);
+        i = j;
+        const size_t dash = part.find('-');
+        if (dash != std::string::npos) {
+            if (part.find('-', dash + 1) != std::string::npos) return false;
+            int32_t a = -1, b = -1;
+            if (!parse_nonneg_int(part.substr(0, dash), &a) ||
+                !parse_nonneg_int(part.substr(dash + 1), &b))
+                return false;
+            if (a > 49 || b > 49) return false;
+            const int32_t lo = std::min(a, b), hi = std::max(a, b);
+            for (int32_t blk = lo; blk <= hi; ++blk) mask |= (1ULL << blk);
+        } else {
+            int32_t a = -1;
+            if (!parse_nonneg_int(part, &a) || a > 49) return false;
+            mask |= (1ULL << a);
+        }
+    }
+    if (mask == 0) return false;
+    *out_mask = mask;
+    return true;
+}
+
+bool parse_keystone_take_from(const char* s, int32_t* out_mode) {
+    if (!out_mode) return false;
+    if (!s || !*s) {
+        *out_mode = H3_KEYSTONE_TAKE_CONTEXT_SLICE;
+        return true;
+    }
+    const std::string v = lower_ascii(trim_ascii(s));
+    if (v.empty() || v == "context_slice" || v == "context slice" || v == "context") {
+        *out_mode = H3_KEYSTONE_TAKE_CONTEXT_SLICE;
+        return true;
+    }
+    if (v.rfind("whole", 0) == 0) {
+        *out_mode = H3_KEYSTONE_TAKE_WHOLE_PIE;
+        return true;
+    }
+    return false;
+}
+
 float quantize_mask(float m, int32_t levels) {
     if (!(m > 0.0f)) return 0.0f;            /* NaN and <= 0: locked */
     if (m >= 1.0f || levels <= 0) return m >= 1.0f ? 1.0f : m;
@@ -443,7 +527,10 @@ bool compute_geiru_plan(const H3GeiruInput& in, H3GeiruPlan* out, std::string* e
     }
 
     /* ---- Geiru Context Noise (clown_context_noise.py _ramp): the held latents get part of the
-     * current noise, most at the start of the held context, none at the join. */
+     * current noise, most at the start of the held context, none at the join. Write exact floats
+     * first; fall back to 1/K quantization after the keystone 0.0f lock only if combined video +
+     * audio held levels exceed the 8-cell extra modulation budget. */
+    std::vector<std::pair<int32_t, float>> noise_raw;
     if (in.degradation_protection != 0 && in.context_noise_strength > 0.0f && p.v_hold > 0) {
         const float strength = clamp01(in.context_noise_strength);
         std::vector<int32_t> held;
@@ -457,7 +544,8 @@ bool compute_geiru_plan(const H3GeiruInput& in, H3GeiruPlan* out, std::string* e
             else if (in.context_noise_fade == H3_NOISE_FADE_NONE) w = 1.0f;
             const float m = strength * w;
             if (m <= 0.0f) continue;
-            p.vmask[(size_t)held[(size_t)i]] = quantize_mask(m, kGeiruVideoLevels);
+            p.vmask[(size_t)held[(size_t)i]] = m;
+            noise_raw.emplace_back(held[(size_t)i], m);
         }
     }
 
@@ -484,12 +572,58 @@ bool compute_geiru_plan(const H3GeiruInput& in, H3GeiruPlan* out, std::string* e
         p.vmask[(size_t)dst] = 0.0f;
     }
 
+    /* Keep exact Context Noise masks when combined held levels fit inside the 8 extra modulation
+     * cells (kGeiruMaxCells - kMaxSegs); quantize Context Noise entries on overflow. */
+    const int32_t kMaxExtraCells = kGeiruMaxCells - 8;
+    if (!noise_raw.empty() &&
+        distinct_held_levels(p.vmask) + distinct_held_levels(p.amask) > kMaxExtraCells) {
+        for (const auto& kv : noise_raw) {
+            if (p.keystone_active && kv.first == p.keystone_dst_idx) continue;
+            p.vmask[(size_t)kv.first] = quantize_mask(kv.second, kGeiruVideoLevels);
+        }
+    }
+
     geiru_window(p.v_hold, p.v_dst0, p.keystone_active, p.keystone_dst_idx, &p.win_lo, &p.win_n);
     if (p.win_n > kGeiruMaxHeldLatents)
         return fail("the held context and keystone span more than 17 latents (56 frames); "
                     "lower overlap_frames or raise drop_first");
     p.v_levels = distinct_held_levels(p.vmask);
     p.a_levels = distinct_held_levels(p.amask);
+
+    /* ---- Geiru Keystone Attention (keystone_attention.py): balance keystone latent 0 against
+     * held context latents (vmask < 0.5) on selected DiT blocks. */
+    if (!std::isfinite(in.keystone_balance) || in.keystone_balance < 0.0f ||
+        in.keystone_balance > 1000.0f)
+        return fail("keystone_balance must be a finite number in 0..1000");
+    if (in.keystone_take_from != H3_KEYSTONE_TAKE_CONTEXT_SLICE &&
+        in.keystone_take_from != H3_KEYSTONE_TAKE_WHOLE_PIE)
+        return fail("unknown keystone_take_from mode");
+    const bool want_ks = in.degradation_protection != 0 && p.keystone_active &&
+                         std::fabs(in.keystone_balance - 1.0f) >= 1e-6f &&
+                         in.keystone_block_mask != 0;
+    if (want_ks) {
+        if (p.keystone_dst_idx != 0)
+            return fail("keystone attention requires keystone_placement at frame 0 "
+                        "(keystone_dst_idx == 0)");
+        int32_t ci_min = INT32_MAX, ci_max = -1;
+        for (int32_t k = 0; k < p.v_hold; ++k) {
+            const int32_t t = p.v_dst0 + k;
+            if (t != 0 && p.vmask[(size_t)t] < 0.5f) {
+                ci_min = std::min(ci_min, t);
+                ci_max = std::max(ci_max, t);
+            }
+        }
+        if (p.vmask[0] < 0.5f && ci_min <= ci_max) {
+            p.keystone_attn_active = true;
+            p.keystone_ki_lo = 0;
+            p.keystone_ki_hi = 1;
+            p.keystone_ci_lo = ci_min;
+            p.keystone_ci_hi = ci_max + 1;
+            p.keystone_balance = in.keystone_balance;
+            p.keystone_block_mask = in.keystone_block_mask;
+            p.keystone_take_from = in.keystone_take_from;
+        }
+    }
     *out = std::move(p);
     return true;
 }

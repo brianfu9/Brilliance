@@ -502,6 +502,9 @@ typedef struct RadKernelInfo {
  * itself). Positive `on` keeps the projection contract above. The core refuses additive vectors
  * over a row without this flag, which would index `v` at a negative offset. */
 #define RAD_KERNEL_CAP_CVEC_ADD (1ull << 2)
+/* An `attn_prefix_self` row that implements single-pass Geiru Keystone Attention (`keystone=1`,
+ * operands `ks_spans` and `ks_balance`). Rows without this flag are excluded when `keystone != 0`. */
+#define RAD_KERNEL_CAP_KEYSTONE_ATTN (1ull << 3)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op

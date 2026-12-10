@@ -1219,8 +1219,15 @@ int ref_attn_prefix_self(const RadArgs* a, RadStream) {
     const bool pv8 = std::strcmp(pv, "fp8") == 0;
     if ((!pv8 && std::strcmp(pv, "bf16") != 0) || pv8 != (vsc != nullptr)) return RAD_E_INVAL;
     if (pv8 && (kv || kdes || vdes)) return RAD_E_UNSUPPORTED;
+    const RadTensor* ksp  = a->n_t > 13 ? t_in(a, 13) : nullptr;
+    const RadTensor* kbal = a->n_t > 14 ? t_in(a, 14) : nullptr;
+    const int64_t ks_param = p_int(a, "keystone", 0);
+    if ((ksp != nullptr) != (kbal != nullptr)) return RAD_E_INVAL;
+    if (ks_param != 0 && !ksp) return RAD_E_INVAL;
+    const bool has_ks = ksp != nullptr;
     const int64_t head_dim = p_int(a, "head_dim", 0), gqa = p_int(a, "gqa", 1);
     const int causal = (int)p_int(a, "causal", 0);
+    if (has_ks && (kv || causal || gqa != 1 || kdes || vdes)) return RAD_E_UNSUPPORTED;
     const int64_t block_size = !kv ? 1 : kv->rank == 4 ? kv->shape[2] : p_int(a, "block_size", 0);
     /* The widest head held in the stack rows below. */
     constexpr int64_t kHdMax = 1024;
@@ -1244,6 +1251,25 @@ int ref_attn_prefix_self(const RadArgs* a, RadStream) {
     for (int64_t s = 0; su && s < n_seq; ++s)
         if (ld_int(su->dtype, su->data, offlin(su, s)) > max_blocks * block_size)
             return RAD_E_SHAPE;
+    if (has_ks) {
+        if (ksp->dtype != RAD_I32 || kbal->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (ksp->rank != 2 || ksp->shape[0] != n_seq || ksp->shape[1] != 5 ||
+            kbal->rank != 1 || kbal->shape[0] != n_seq)
+            return RAD_E_SHAPE;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t slen = cu_at(cu, s + 1) - cu_at(cu, s);
+            const int64_t ki0 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 0));
+            const int64_t ki1 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 1));
+            const int64_t ci0 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 2));
+            const int64_t ci1 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 3));
+            const int64_t md  = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 4));
+            const float   bal = ldt(kbal, offlin(kbal, s));
+            if (ki0 < 0 || ki0 > ki1 || ki1 > slen ||
+                ci0 < 0 || ci0 > ci1 || ci1 > slen ||
+                (md != 0 && md != 1) || !std::isfinite(bal) || bal < 0.0f)
+                return RAD_E_INVAL;
+        }
+    }
     const int64_t q_rs = row_stride(q, q_heads * head_dim),
         k_rs = row_stride(k, kv_heads * head_dim);
     const int64_t v_rs = row_stride(v, kv_heads * head_dim),
@@ -1306,15 +1332,53 @@ int ref_attn_prefix_self(const RadArgs* a, RadStream) {
         float acc[kHdMax];
         for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
         float sum = 0.0f;
-        for (int64_t j = 0; j < nk; ++j) {
-            const float p = ref_exp(dot(j) - mx);
-            sum += p;
-            const float wgt = pv8 ? round_dt(RAD_F8E4M3, 448.0f * p) : p;
-            if (j < P) {
-                for (int64_t d = 0; d < head_dim; ++d) acc[d] += wgt * pkey(j, d, true);
+        if (has_ks) {
+            const int64_t ki0 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 0));
+            const int64_t ki1 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 1));
+            const int64_t ci0 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 2));
+            const int64_t ci1 = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 3));
+            const int64_t md  = ld_int(ksp->dtype, ksp->data, offlin(ksp, s * 5 + 4));
+            const float   b   = std::max(ldt(kbal, offlin(kbal, s)), 1e-6f);
+            float accK[kHdMax], accC[kHdMax], accR[kHdMax];
+            for (int64_t d = 0; d < head_dim; ++d) accK[d] = accC[d] = accR[d] = 0.0f;
+            float sK = 0.0f, sC = 0.0f, sR = 0.0f;
+            for (int64_t j = 0; j < nk; ++j) {
+                const float p = ref_exp(dot(j) - mx);
+                const float wgt = pv8 ? round_dt(RAD_F8E4M3, 448.0f * p) : p;
+                const int64_t vb = (b0 + j) * v_rs + kh * head_dim;
+                if (j >= ki0 && j < ki1) {
+                    sK += p;
+                    for (int64_t d = 0; d < head_dim; ++d) accK[d] += wgt * ldt(v, vb + d);
+                } else if (j >= ci0 && j < ci1) {
+                    sC += p;
+                    for (int64_t d = 0; d < head_dim; ++d) accC[d] += wgt * ldt(v, vb + d);
+                } else {
+                    sR += p;
+                    for (int64_t d = 0; d < head_dim; ++d) accR[d] += wgt * ldt(v, vb + d);
+                }
+            }
+            if (md == 0) {
+                const float den = b * sK + sC;
+                const float beta = den > 0.0f ? (sK + sC) / den : 1.0f;
+                for (int64_t d = 0; d < head_dim; ++d)
+                    acc[d] = beta * (b * accK[d] + accC[d]) + accR[d];
+                sum = sK + sC + sR;
             } else {
-                const int64_t vb = (b0 + j - P) * v_rs + kh * head_dim;
-                for (int64_t d = 0; d < head_dim; ++d) acc[d] += wgt * ldt(v, vb + d);
+                for (int64_t d = 0; d < head_dim; ++d)
+                    acc[d] = b * accK[d] + accC[d] + accR[d];
+                sum = b * sK + sC + sR;
+            }
+        } else {
+            for (int64_t j = 0; j < nk; ++j) {
+                const float p = ref_exp(dot(j) - mx);
+                sum += p;
+                const float wgt = pv8 ? round_dt(RAD_F8E4M3, 448.0f * p) : p;
+                if (j < P) {
+                    for (int64_t d = 0; d < head_dim; ++d) acc[d] += wgt * pkey(j, d, true);
+                } else {
+                    const int64_t vb = (b0 + j - P) * v_rs + kh * head_dim;
+                    for (int64_t d = 0; d < head_dim; ++d) acc[d] += wgt * ldt(v, vb + d);
+                }
             }
         }
         const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;

@@ -324,7 +324,7 @@ struct DitBlock {
     LinearQ  qkv{}, o{}, gate_up{}, down{};
     QuantAct   q_attn{};
     GateQuant gq{};
-    rad_op     op_mq1 = 0, op_mq2 = 0, op_qkr = 0, op_attn = 0, op_ar1 = 0, op_ar2 = 0;
+    rad_op     op_mq1 = 0, op_mq2 = 0, op_qkr = 0, op_attn = 0, op_attn_ks = 0, op_ar1 = 0, op_ar2 = 0;
     rad_op     op_sel = 0, op_vsa = 0;
     rad_op     op_kq = 0;          /* the keys to int8 codes for the attention's scores */
     rad_op     op_vq = 0;          /* the values to E4M3 codes for the attention's P.V */
@@ -1387,6 +1387,21 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                                 RAD_STR("pv", "fp8")),
                                      RAD_NOWEIGHTS),
                            { m.b_qkv, m.b_k8, m.b_ks, m.b_v8, m.b_vs }, { m.a_attn.x });
+            B.op_attn_ks = RAD_OP_OPT(b, "attn_prefix_self",
+                                      RAD_PARAMS(RAD_INT("q_len", T), RAD_INT("head_dim", hd),
+                                                 RAD_INT("gqa", 1), RAD_INT("block_size", 16),
+                                                 RAD_INT("causal", 0), RAD_STR("q_dtype", "bf16"),
+                                                 RAD_STR("kv_dtype", "bf16"),
+                                                 RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
+                                                 RAD_INT("max_ctx", 0), RAD_INT("n_head", g.n_head),
+                                                 RAD_INT("max_seqs", 1), RAD_STR("qk", "i8"),
+                                                 RAD_STR("pv", "fp8"), RAD_INT("keystone", 1)),
+                                      RAD_NOWEIGHTS);
+            if (B.op_attn_ks && rad_op_resolved(b, B.op_attn_ks)) {
+                rw(b, B.op_attn_ks, { m.b_qkv, m.b_k8, m.b_ks, m.b_v8, m.b_vs }, { m.a_attn.x });
+            } else {
+                B.op_attn_ks = 0;
+            }
         }
         if (!B.op_kq || !B.op_vq || (!m.vsa_gated && !B.op_attn)) return RAD_E_INVAL;
         RAD_ARCH_TRY(B.q_attn.declare(b, g, m.a_attn, qd));
@@ -2957,6 +2972,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (m.venc || m.aenc) d.max_mod_cells = kMaxSegs;
         RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+        bool all_ks = !m.vsa_gated && !m.dit.empty();
+        for (const DitBlock& B : m.dit)
+            if (!B.op_attn_ks) { all_ks = false; break; }
+        RAD_ARCH_TRY(rad_video_set_keystone_attn(b, (all_ks && d.latent_out != RAD_NULL_HANDLE) ? 1 : 0));
     }
 
     rad_note(b, "rank %d/%d: MiniMax-H3 t2va -- text encoder %lld layers (%lld heads a rank), "
@@ -3115,6 +3134,21 @@ static void keystone_restore(RadCtx* c, const RadVideoGenBatch* V, const Model& 
                 RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
 }
 
+/* Puts back every held video latent from b_vclean into b_vstate. Runs after keystone_restore on
+ * the final step and in step_vsave so held latents whose Context Noise mask reached 1.0 are
+ * restored cleanly without touching unwritten gap latents in [1, v_dst0). */
+static void held_video_restore(RadCtx* c, const RadVideoGenBatch* V, const Model& m,
+                               const GeiruWin& w) {
+    if (!(V->geiru_flags & 1) || V->v_hold_latents <= 0) return;
+    const int64_t lane = V->lane;
+    const int64_t vn = (int64_t)V->v_hold_latents * w.ppf;
+    RAD_ISSUE_N(c, m.op_fcopy_v, vn,
+                brow_slice(m.b_vclean, lane * m.maxH + w.row(V->v_dst0), vn, kPatchVals),
+                brow_slice(m.b_vstate, lane * m.maxV + (int64_t)V->v_dst0 * w.ppf, vn,
+                           kPatchVals),
+                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+}
+
 /* VSAVE: the held rows' clean latents put back (the last step's re-impose at sigma 0 already
  * did, this makes the file independent of that), then the lane's video and soundtrack as the
  * .h3lat payload, bf16, into gen.latent for the readback. */
@@ -3131,6 +3165,7 @@ static void step_vsave(RadCtx* c, const RadBatch* batch, const Model& m) {
                     brow_slice(m.b_vstate, lane * m.maxV + w.lo * w.ppf, w.rows(), kPatchVals),
                     RAD_NONE, praw(V->vmask_d + w.lo, RAD_F32, w.n),
                     praw(V->geom_d, RAD_I32, RAD_VGEOM_N), RAD_NONE, RAD_NONE);
+        held_video_restore(c, V, m, w);
     }
     if ((V->geiru_flags & 2) && V->amask_d && arows > 0)
         RAD_ISSUE_N(c, m.op_frestore_a, arows,
@@ -3584,7 +3619,20 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                     RAD_W(B.w_kn));
         RAD_ISSUE_N(c, B.op_kq, R, bcol(m.b_qkv, qd, qd, R), brows(m.b_k8, R), brows(m.b_ks, R));
         RAD_ISSUE_N(c, B.op_vq, R, bcol(m.b_qkv, 2 * qd, qd, R), brows(m.b_v8, R), RAD_B(m.b_vs));
-        if (use_vsa && B.op_vsa) {
+        const bool ks_block = (V->geiru_flags & 4) && l < 64 &&
+                              (((V->keystone_block_mask >> l) & 1ULL) != 0);
+        if (ks_block) {
+            if (!B.op_attn_ks || !V->keystone_spans_d || !V->keystone_bal_d) {
+                rad_step_fail(c, "minimaxh3: keystone attention requested but not supported by "
+                                 "this checkpoint or backend");
+                return;
+            }
+            RAD_ISSUE_N(c, B.op_attn_ks, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
+                        brows(m.b_v8, R), RAD_NONE, RAD_NONE, RAD_NONE, cu, RAD_NONE, RAD_NONE,
+                        brows(m.b_k8, R), brows(m.b_ks, R), brows(m.a_attn.x, R), RAD_B(m.b_vs),
+                        praw2(V->keystone_spans_d, RAD_I32, 1, 5),
+                        praw(V->keystone_bal_d, RAD_F32, 1));
+        } else if (use_vsa && B.op_vsa) {
             const RadOperand pooled_values = m.vsa_gated ? bcol(m.b_qkv, 2 * qd, qd, R) : RAD_NONE;
             const RadOperand coarse = m.vsa_gated ? RAD_B(m.b_coarse) : RAD_NONE;
             const RadOperand gate = m.vsa_gated ? bcol(m.b_qkv, 3 * qd, qd, R) : RAD_NONE;
@@ -3675,7 +3723,10 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const bool mult = V->sampler == RAD_SAMPLER_RES_MULTISTEP;
     if (geiru_v) reimpose_v(V->sched + 2, mult);
     if (geiru_a) reimpose_a(V->sched + 5, mult);
-    if (geiru_v && V->n_steps > 0 && V->step == V->n_steps - 1) keystone_restore(c, V, m, gw);
+    if (geiru_v && V->n_steps > 0 && V->step == V->n_steps - 1) {
+        keystone_restore(c, V, m, gw);
+        held_video_restore(c, V, m, gw);
+    }
 }
 
 /* The soundtrack: both channels, each a sequence, through the audio decoder, then interleaved. */

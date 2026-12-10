@@ -1572,24 +1572,34 @@ TEST(geiru_carry_fields_and_latent_parts_reach_the_generator) {
 }
 
 /* What this build refuses, each a 400 naming its field before anything is queued: keystone
- * attention, a latent with latent_upscale, a file that is not .h3lat, a job with no latent, and
- * any latent field on a model that does not carry latents. */
+ * attention when the model lacks it, invalid keystone fields, a latent with latent_upscale, a file
+ * that is not .h3lat, a job with no latent, and any latent field on a model that does not carry
+ * latents. */
 TEST(geiru_requests_this_build_cannot_serve_are_400s) {
     Videos v;
     v.gen.inf.can_latent = true;
+    v.gen.inf.can_keystone_attn = false;
     v.gen.inf.upscale_max = 2.0;
-    const std::string want = "keystone attention (keystone_balance > 1, keystone_blocks, "
-                             "keystone_take_from) is not in this build";
-    for (const auto& [field, value] : std::vector<std::pair<std::string, json>>{
-             { "keystone_balance", 2.5 }, { "keystone_blocks", "31-33,36-44,47" },
-             { "keystone_take_from", "last" } }) {
-        const HttpResponse r = v.create(Videos::body({ { field, value } }));
+    const std::string lat = h3lat_256();
+    /* Keystone attention active (keystone_latent + balance != 1 + non-empty mask) on a model
+     * without can_keystone_attn returns 400. */
+    {
+        HttpRequest q = geiru_form({
+            FormPart{ "keystone_latent", "k.h3lat", "application/octet-stream", lat },
+            FormPart{ "keystone_balance", "", "", "10.0" },
+        });
+        const HttpResponse r = v.f->srv->router().dispatch(q);
         CHECK_EQ(r.status, 400);
         const json e = json::parse(r.body, nullptr, false)["error"];
-        CHECK_EQ(str_at(e, "param"), field);
-        CHECK(has(str_at(e, "message"), want));
+        CHECK_EQ(str_at(e, "param"), std::string("keystone_balance"));
+        CHECK(has(str_at(e, "message"), "not supported"));
     }
+    /* Validation of keystone_balance, keystone_blocks, keystone_take_from. */
     CHECK_EQ(v.refused(Videos::body({ { "keystone_balance", -1 } })), std::string("keystone_balance"));
+    CHECK_EQ(v.refused(Videos::body({ { "keystone_balance", 1001 } })), std::string("keystone_balance"));
+    CHECK_EQ(v.refused(Videos::body({ { "keystone_blocks", "99" } })), std::string("keystone_blocks"));
+    CHECK_EQ(v.refused(Videos::body({ { "keystone_take_from", "last" } })),
+             std::string("keystone_take_from"));
     CHECK_EQ(v.refused(Videos::body({ { "context_noise_strength", 1.5 } })),
              std::string("context_noise_strength"));
     CHECK_EQ(v.refused(Videos::body({ { "context_noise_fade", "cubic" } })),
@@ -1599,7 +1609,6 @@ TEST(geiru_requests_this_build_cannot_serve_are_400s) {
              std::string("prev_latent_job"));
     CHECK_EQ(v.refused(Videos::body({ { "keystone_latent_job", "../x" } })),
              std::string("keystone_latent_job"));
-    const std::string lat = h3lat_256();
     for (const char* part : { "prev_latent", "keystone_latent" }) {
         HttpRequest q = geiru_form({ FormPart{ "latent_upscale", "", "", "2.0" },
                                      FormPart{ part, "a.h3lat", "application/octet-stream", lat } });
@@ -1611,8 +1620,45 @@ TEST(geiru_requests_this_build_cannot_serve_are_400s) {
         CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
     }
     CHECK_EQ(v.gen.got.size(), (size_t)0);
-    /* keystone_balance 1 is no attention at all: taken. */
+    /* keystone_balance 1 is no attention at all: taken even when can_keystone_attn is false. */
     REQUIRE_EQ(v.create(Videos::body({ { "keystone_balance", 1.0 } })).status, 200);
+    /* Keystone attention fields accepted when can_keystone_attn is true; /v1/models advertises it. */
+    v.gen.inf.can_keystone_attn = true;
+    {
+        HttpRequest mq;
+        mq.method = "GET";
+        mq.path = "/v1/models";
+        const HttpResponse mr = v.f->srv->router().dispatch(mq);
+        REQUIRE_EQ(mr.status, 200);
+        const json caps_on = json::parse(mr.body, nullptr, false)["data"][0]["capabilities"];
+        CHECK(caps_on.value("video_keystone_attention", false));
+        HttpRequest q = geiru_form({
+            FormPart{ "prev_latent", "p.h3lat", "application/octet-stream", lat },
+            FormPart{ "keystone_latent", "k.h3lat", "application/octet-stream", lat },
+            FormPart{ "keystone_balance", "", "", "10.0" },
+            FormPart{ "keystone_blocks", "", "", "31-33, 36-44, 47" },
+            FormPart{ "keystone_take_from", "", "", "whole pie" },
+            FormPart{ "context_noise_fade", "", "", "none" },
+        });
+        const HttpResponse r = v.f->srv->router().dispatch(q);
+        REQUIRE_EQ(r.status, 200);
+        const gen::VideoRequest& g = v.gen.last();
+        CHECK_NEAR(g.keystone_balance, 10.0f, 1e-6f);
+        CHECK_EQ(g.keystone_block_mask, rad_h3::kGeiruLightingBlockMask);
+        CHECK_EQ(g.keystone_take_from, (int32_t)rad_h3::H3_KEYSTONE_TAKE_WHOLE_PIE);
+        CHECK_EQ(g.context_noise_fade, (int32_t)rad_h3::H3_NOISE_FADE_NONE);
+        v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
+    }
+    v.gen.inf.can_keystone_attn = false;
+    {
+        HttpRequest mq;
+        mq.method = "GET";
+        mq.path = "/v1/models";
+        const HttpResponse mr = v.f->srv->router().dispatch(mq);
+        REQUIRE_EQ(mr.status, 200);
+        const json caps_off = json::parse(mr.body, nullptr, false)["data"][0]["capabilities"];
+        CHECK(!caps_off.contains("video_keystone_attention"));
+    }
     v.gen.inf.can_latent = false;
     CHECK_EQ(v.refused(Videos::body({ { "save_latent", true } })), std::string("save_latent"));
     HttpRequest q = geiru_form({ FormPart{ "prev_latent", "a.h3lat", "application/octet-stream", lat } });

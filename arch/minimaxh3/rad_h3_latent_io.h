@@ -62,6 +62,19 @@ enum H3KeystonePlacement : int32_t {
     H3_KEYSTONE_PLACE_LAST_HELD  = -3,
 };
 
+enum H3KeystoneTakeFrom : int32_t {
+    H3_KEYSTONE_TAKE_CONTEXT_SLICE = 0,
+    H3_KEYSTONE_TAKE_WHOLE_PIE     = 1,
+};
+
+/* Geiru 1.1.38 lighting blocks (31-33, 36-44, 47): the 13 H3 DiT blocks that carry brightness. */
+constexpr uint64_t kGeiruLightingBlockMask =
+    (1ULL << 31) | (1ULL << 32) | (1ULL << 33) |
+    (1ULL << 36) | (1ULL << 37) | (1ULL << 38) | (1ULL << 39) | (1ULL << 40) |
+    (1ULL << 41) | (1ULL << 42) | (1ULL << 43) | (1ULL << 44) |
+    (1ULL << 47);
+constexpr uint64_t kGeiruAllBlockMask = (1ULL << 50) - 1ULL;
+
 struct H3LatentHeader {
     uint32_t magic_le      = kH3LatMagicLe;
     uint32_t version       = kH3LatVersion;
@@ -107,6 +120,8 @@ bool read_h3_latent_file(const std::string& path, H3Latent* out,
 
 bool parse_noise_fade(const char* s, int32_t* out_fade);
 bool parse_keystone_placement(const char* s, int32_t* out_place);
+bool parse_keystone_blocks(const char* s, uint64_t* out_mask);
+bool parse_keystone_take_from(const char* s, int32_t* out_mode);
 
 /* m quantized to a multiple of 1 / levels in [0, 1] (the file comment). */
 float quantize_mask(float m, int32_t levels);
@@ -148,7 +163,10 @@ struct H3GeiruInput {
     int32_t context_noise_fade     = H3_NOISE_FADE_LINEAR;
     int32_t context_noise_skip_first = 1;
 
-    int32_t keystone_placement     = H3_KEYSTONE_PLACE_FRAME0;
+    int32_t  keystone_placement     = H3_KEYSTONE_PLACE_FRAME0;
+    float    keystone_balance       = 1.0f;
+    uint64_t keystone_block_mask    = kGeiruLightingBlockMask;
+    int32_t  keystone_take_from     = H3_KEYSTONE_TAKE_CONTEXT_SLICE;
 };
 
 struct H3GeiruPlan {
@@ -166,6 +184,15 @@ struct H3GeiruPlan {
     int32_t keystone_src_idx  = 0;   /* the source clip's latent 0 */
     int32_t keystone_dst_idx  = 0;
     bool    save_key_orig     = false;   /* the keystone covers a held latent: put it back after */
+
+    bool     keystone_attn_active = false;
+    int32_t  keystone_ki_lo       = 0;
+    int32_t  keystone_ki_hi       = 0;
+    int32_t  keystone_ci_lo       = 0;
+    int32_t  keystone_ci_hi       = 0;
+    float    keystone_balance     = 1.0f;
+    uint64_t keystone_block_mask  = 0;
+    int32_t  keystone_take_from   = H3_KEYSTONE_TAKE_CONTEXT_SLICE;
 
     /* The latents the lane's carry holds: [win_lo, win_lo + win_n), every latent with vmask < 1. */
     int32_t win_lo            = 0;

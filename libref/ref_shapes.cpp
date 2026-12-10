@@ -2935,6 +2935,13 @@ SHAPE_FN(attn_prefix_self) {
     o.t(Q,  { M, nh, hd });                                   /* out */
     if (pv8) o.f32({ kvh * hd });            /* v_scale: one a column */
     else     o.skip();
+    const int64_t ks = GD("keystone", 0);
+    if (ks) {
+        if (pre || !pv8 || gqa != 1 || GD("causal", 0) != 0) return RAD_E_UNSUPPORTED;
+        o.idx_c({ S, 5 }, 0).sig({ S });
+    } else {
+        o.skip(2);
+    }
     return o.finish("attn_prefix_self", operand, out);
 }
 

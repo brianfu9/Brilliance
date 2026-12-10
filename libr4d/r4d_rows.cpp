@@ -2620,6 +2620,11 @@ static const RadConstraint cAttnPrefixSelf[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
     C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cAttnPrefixSelfKs[] = {
+    C_EQ("head_dim", 128), C_EQ("gqa", 1), C_EQ("block_size", 16), C_EQ("causal", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_IN("pv", "fp8"),
+    C_EQ("keystone", 1),
+};
 static const RadConstraint cAttnDenseH128[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
 };
@@ -5491,6 +5496,13 @@ ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
     "head_dim 128, 1/2/4/7/8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
     "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
     R4D_PRIO_ONLY, cAttnPrefixSelf, r4d_rad_attn_prefix_self),
+
+ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16_ks", "attn_prefix_self", "attn",
+    "prefix-free fp8 P.V self attention with single-pass Geiru Keystone Attention rebalancing",
+    "head_dim 128, gqa 1, causal 0, pv fp8, keystone 1, ks_spans [S, 5] i32 and ks_balance [S] f32",
+    "bf16 q/out, bf16 or i8 Q.K codes, E4M3 V codes and P, unboosted 3-phase fp32 accumulate",
+    R4D_PRIO_ONLY + 1, cAttnPrefixSelfKs, r4d_rad_attn_prefix_self, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, RAD_KERNEL_CAP_KEYSTONE_ATTN),
 
 ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "dense varlen attention over cu_seqlens, causal or bidirectional",

@@ -15744,3 +15744,259 @@ TEST(the_keystone_is_locked_through_sampling_and_the_real_latent_put_back) {
     for (int64_t i = 2 * ppf * n; i < M * n; ++i) CHECK_EQ(x.at(i), 9.0f);
 }
 
+/* Geiru Keystone Attention parsers, exact Context Noise masks when combined video + audio held
+ * levels fit within 8 extra cells, and keystone_dst_idx == 0 enforcement. */
+TEST(geiru_keystone_blocks_take_from_and_exact_masks) {
+    uint64_t mask = 0;
+    CHECK(rad_h3::parse_keystone_blocks(nullptr, &mask));
+    CHECK_EQ(mask, rad_h3::kGeiruLightingBlockMask);
+    CHECK(rad_h3::parse_keystone_blocks("lighting blocks", &mask));
+    CHECK_EQ(mask, rad_h3::kGeiruLightingBlockMask);
+    CHECK(rad_h3::parse_keystone_blocks("31-33, 36-44, 47", &mask));
+    CHECK_EQ(mask, rad_h3::kGeiruLightingBlockMask);
+    CHECK(rad_h3::parse_keystone_blocks("31 - 33 ; 44-36 , 47", &mask));
+    CHECK_EQ(mask, rad_h3::kGeiruLightingBlockMask);
+    CHECK(rad_h3::parse_keystone_blocks("all", &mask));
+    CHECK_EQ(mask, rad_h3::kGeiruAllBlockMask);
+    CHECK(rad_h3::parse_keystone_blocks("none", &mask));
+    CHECK_EQ(mask, (uint64_t)0);
+    CHECK(!rad_h3::parse_keystone_blocks("50", &mask));
+    CHECK(!rad_h3::parse_keystone_blocks("abc", &mask));
+    CHECK(!rad_h3::parse_keystone_blocks("1-2-3", &mask));
+
+    int32_t mode = -1;
+    CHECK(rad_h3::parse_keystone_take_from("", &mode));
+    CHECK_EQ(mode, (int32_t)rad_h3::H3_KEYSTONE_TAKE_CONTEXT_SLICE);
+    CHECK(rad_h3::parse_keystone_take_from("context slice", &mode));
+    CHECK_EQ(mode, (int32_t)rad_h3::H3_KEYSTONE_TAKE_CONTEXT_SLICE);
+    CHECK(rad_h3::parse_keystone_take_from("whole pie", &mode));
+    CHECK_EQ(mode, (int32_t)rad_h3::H3_KEYSTONE_TAKE_WHOLE_PIE);
+    CHECK(rad_h3::parse_keystone_take_from("whole_pie", &mode));
+    CHECK_EQ(mode, (int32_t)rad_h3::H3_KEYSTONE_TAKE_WHOLE_PIE);
+    CHECK(!rad_h3::parse_keystone_take_from("last", &mode));
+
+    /* Geiru 1.1.38 default: overlap 39, drop_last 17 -> v_hold 7, context_noise_strength 0.8
+     * linear skip_first -> exact unquantized ramp {0.0, 0.8, 0.64, 0.48, 0.32, 0.16, 0.0};
+     * v_levels = 6, a_levels = 1 -> 7 <= 8 extra cells! ki = [0, 1), ci = [3, 7). */
+    rad_h3::H3GeiruInput in;
+    in.has_prev = true;
+    in.prev_video_latents = 42; in.prev_audio_steps = 235; in.prev_ppf = 64;
+    in.cur_video_latents = 42;  in.cur_audio_steps = 235;  in.cur_ppf = 64;
+    in.has_keystone = true; in.keystone_video_latents = 42; in.keystone_ppf = 64;
+    in.overlap_frames = 39; in.drop_last = 17; in.hold_audio = 1;
+    in.context_noise_strength = 0.8f;
+    in.keystone_balance = 10.0f;
+    in.keystone_block_mask = rad_h3::kGeiruLightingBlockMask;
+    in.keystone_take_from = rad_h3::H3_KEYSTONE_TAKE_CONTEXT_SLICE;
+    std::string err;
+    rad_h3::H3GeiruPlan p;
+    REQUIRE(rad_h3::compute_geiru_plan(in, &p, &err));
+    CHECK_EQ(p.v_hold, 7);
+    CHECK_NEAR(p.vmask[0], 0.0f, 1e-6);
+    CHECK_NEAR(p.vmask[1], 0.8f, 1e-6);
+    CHECK_NEAR(p.vmask[2], 0.64f, 1e-6);
+    CHECK_NEAR(p.vmask[3], 0.48f, 1e-6);
+    CHECK_NEAR(p.vmask[4], 0.32f, 1e-6);
+    CHECK_NEAR(p.vmask[5], 0.16f, 1e-6);
+    CHECK_NEAR(p.vmask[6], 0.0f, 1e-6);
+    CHECK_EQ(p.v_levels, 6);
+    CHECK_EQ(p.a_levels, 1);
+    CHECK(p.keystone_attn_active);
+    CHECK_EQ(p.keystone_ki_lo, 0);
+    CHECK_EQ(p.keystone_ki_hi, 1);
+    CHECK_EQ(p.keystone_ci_lo, 3);
+    CHECK_EQ(p.keystone_ci_hi, 7);
+    CHECK_NEAR(p.keystone_balance, 10.0f, 1e-6);
+
+    /* Off-gate abs(balance - 1.0) < 1e-6 leaves keystone_attn_active false. */
+    rad_h3::H3GeiruInput off = in;
+    off.keystone_balance = 1.0f + 5e-7f;
+    REQUIRE(rad_h3::compute_geiru_plan(off, &p, &err));
+    CHECK(!p.keystone_attn_active);
+
+    /* Non-zero keystone placement with active Keystone Attention is refused. */
+    rad_h3::H3GeiruInput bad = in;
+    bad.keystone_placement = rad_h3::H3_KEYSTONE_PLACE_LAST_HELD;
+    CHECK(!rad_h3::compute_geiru_plan(bad, &p, &err));
+    CHECK(err.find("frame 0") != std::string::npos);
+
+    /* Non-zero placement is allowed when balance == 1.0 (attention off). */
+    bad.keystone_balance = 1.0f;
+    REQUIRE(rad_h3::compute_geiru_plan(bad, &p, &err));
+    CHECK(!p.keystone_attn_active);
+    CHECK_EQ(p.keystone_dst_idx, 6);
+}
+
+/* Keystone Attention in attn_prefix_self: algebraic equivalence of the unboosted 3-phase beta
+ * method against direct Geiru finish() across context_slice and whole_pie, plus i8+fp8, S=2,
+ * tiny bf16 Q rows, and invalid-span rejections. */
+TEST(attn_prefix_self_keystone_attention_matches_geiru_formula) {
+    /* 1. Direct float64 algebraic identity check: Geiru finish() vs unboosted 3-phase beta. */
+    const int64_t N = 24, D = 8;
+    const double scores[N] = {
+        1.2, -0.4, 0.7, 0.1, -1.5, 2.3, 0.5, -0.8, 1.9, 0.2, -0.1, 0.4,
+        -0.6, 1.1, 0.8, -2.0, 0.3, 1.4, -0.2, 0.0, -0.9, 0.6, 1.7, -0.3
+    };
+    double vals[N][D];
+    for (int64_t j = 0; j < N; ++j)
+        for (int64_t d = 0; d < D; ++d)
+            vals[j][d] = std::sin((double)(j * 13 + d * 7 + 1)) * 0.7;
+
+    auto verify_formula = [&](int64_t ki0, int64_t ki1, int64_t ci0, int64_t ci1,
+                              int mode, double bal) {
+        const double b = std::max(bal, 1e-6);
+        double mx = -1e300;
+        for (int64_t j = 0; j < N; ++j) mx = std::max(mx, scores[j]);
+        double p[N], Z = 0.0;
+        for (int64_t j = 0; j < N; ++j) { p[j] = std::exp(scores[j] - mx); Z += p[j]; }
+        double pK = 0.0, pC = 0.0;
+        for (int64_t j = 0; j < N; ++j) {
+            if (j >= ki0 && j < ki1) pK += p[j] / Z;
+            else if (j >= ci0 && j < ci1) pC += p[j] / Z;
+        }
+        /* Direct Geiru finish() weights. */
+        double ref_o[D] = {};
+        for (int64_t j = 0; j < N; ++j) {
+            double w = p[j] / Z;
+            if (mode == 0) {
+                const double den = b * pK + pC;
+                const double beta = den > 0.0 ? (pK + pC) / den : 1.0;
+                if (j >= ki0 && j < ki1) w *= beta * b;
+                else if (j >= ci0 && j < ci1) w *= beta;
+            } else {
+                const double z2 = (b - 1.0) * pK + 1.0;
+                if (j >= ki0 && j < ki1) w = (b * w) / z2;
+                else w = w / z2;
+            }
+            for (int64_t d = 0; d < D; ++d) ref_o[d] += w * vals[j][d];
+        }
+        /* Unboosted 3-phase online softmax simulation (Phase 1 K, acc *= b; Phase 2 C;
+         * boundary rescale; Phase 3 Rest). */
+        double m_ref = -1e300, acc[D] = {}, lK = 0.0, lC = 0.0, l_i = 0.0;
+        for (int64_t j = ki0; j < ki1; ++j) {
+            const double mn = std::max(m_ref, scores[j]);
+            const double al = std::exp(m_ref - mn);
+            for (int64_t d = 0; d < D; ++d) acc[d] *= al;
+            lK *= al; m_ref = mn;
+            const double pj = std::exp(scores[j] - m_ref);
+            lK += pj;
+            for (int64_t d = 0; d < D; ++d) acc[d] += pj * vals[j][d];
+        }
+        for (int64_t d = 0; d < D; ++d) acc[d] *= b;
+        for (int64_t j = ci0; j < ci1; ++j) {
+            if (j >= ki0 && j < ki1) continue;
+            const double mn = std::max(m_ref, scores[j]);
+            const double al = std::exp(m_ref - mn);
+            for (int64_t d = 0; d < D; ++d) acc[d] *= al;
+            lK *= al; lC *= al; m_ref = mn;
+            const double pj = std::exp(scores[j] - m_ref);
+            lC += pj;
+            for (int64_t d = 0; d < D; ++d) acc[d] += pj * vals[j][d];
+        }
+        if (mode == 0) {
+            const double den = b * lK + lC;
+            const double beta = den > 0.0 ? (lK + lC) / den : 1.0;
+            for (int64_t d = 0; d < D; ++d) acc[d] *= beta;
+            l_i = lK + lC;
+        } else {
+            l_i = b * lK + lC;
+        }
+        for (int64_t j = 0; j < N; ++j) {
+            if ((j >= ki0 && j < ki1) || (j >= ci0 && j < ci1)) continue;
+            const double mn = std::max(m_ref, scores[j]);
+            const double al = std::exp(m_ref - mn);
+            for (int64_t d = 0; d < D; ++d) acc[d] *= al;
+            l_i *= al; m_ref = mn;
+            const double pj = std::exp(scores[j] - m_ref);
+            l_i += pj;
+            for (int64_t d = 0; d < D; ++d) acc[d] += pj * vals[j][d];
+        }
+        for (int64_t d = 0; d < D; ++d) CHECK_NEAR(acc[d] / l_i, ref_o[d], 1e-6);
+    };
+
+    for (double bal : { 0.0, 0.5, 1.0, 10.0, 20.0 }) {
+        verify_formula(0, 3, 5, 12, 0, bal);   /* context_slice */
+        verify_formula(0, 3, 5, 12, 1, bal);   /* whole_pie */
+        verify_formula(4, 7, 2, 10, 0, bal);   /* ki inside ci */
+        verify_formula(0, 3, 0, 0, 1, bal);    /* whole_pie empty ci */
+    }
+
+    /* 2. libref attn_prefix_self (S = 2, i8 + fp8, balance = 1.0 baseline match, 10.0 shift,
+     * tiny bf16 query row, and invalid-span rejections). */
+    const int64_t M = 14, hd = 8, nh = 2;
+    T q(RAD_BF16, { M, nh, hd }), k(RAD_BF16, { M, nh, hd });
+    T k8(RAD_I8, { M, nh, hd }), ks(RAD_F32, { M, nh });
+    T v8(RAD_F8E4M3, { M, nh, hd }), vs(RAD_F32, { nh * hd });
+    T cu(RAD_I32, { 3 }); cu.n({ 0, 6, M });
+    std::vector<float> qv((size_t)(M * nh * hd)), kv((size_t)(M * nh * hd));
+    std::vector<float> v8v((size_t)(M * nh * hd)), vsv((size_t)(nh * hd), 1.0f);
+    for (int64_t i = 0; i < M * nh * hd; ++i) {
+        qv[(size_t)i] = std::sin((float)(i * 3 + 1)) * 0.5f;
+        kv[(size_t)i] = std::cos((float)(i * 5 + 2)) * 0.5f;
+        v8v[(size_t)i] = (float)((i % 7) - 3);
+    }
+    /* Row 0: tiny nonzero bf16 query values. */
+    for (int64_t d = 0; d < nh * hd; ++d) qv[(size_t)d] = 1e-4f * (float)((d % 3) + 1);
+    q.f(qv); k.f(kv); v8.f(v8v); vs.f(vsv);
+    REQUIRE_OK(run("quant_act_i8g", A().t(k).t(k8).t(ks)
+                       .i("M", M).i("n", nh * hd).i("group", hd).s("dtype", "bf16")));
+
+    T o_base(RAD_BF16, { M, nh, hd }), o_ks1(RAD_BF16, { M, nh, hd }), o_ks10(RAD_BF16, { M, nh, hd });
+    REQUIRE_OK(run("attn_prefix_self",
+                   A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                    .t(k8).t(ks).t(o_base).t(vs)
+                    .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                    .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                    .s("qk", "i8").s("pv", "fp8")));
+
+    T spans(RAD_I32, { 2, 5 }); spans.n({ 0, 1, 2, 4, 0,   0, 2, 0, 0, 1 });
+    T bal1(RAD_F32, { 2 });     bal1.f({ 1.0f, 1.0f });
+    T bal10(RAD_F32, { 2 });    bal10.f({ 10.0f, 0.0f });
+    REQUIRE_OK(run("attn_prefix_self",
+                   A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                    .t(k8).t(ks).t(o_ks1).t(vs).t(spans).t(bal1)
+                    .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                    .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                    .s("qk", "i8").s("pv", "fp8").i("keystone", 1)));
+    for (int64_t i = 0; i < M * nh * hd; ++i) CHECK_NEAR(o_ks1.at(i), o_base.at(i), 1e-2);
+
+    REQUIRE_OK(run("attn_prefix_self",
+                   A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                    .t(k8).t(ks).t(o_ks10).t(vs).t(spans).t(bal10)
+                    .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                    .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                    .s("qk", "i8").s("pv", "fp8").i("keystone", 1)));
+    bool shifted = false;
+    for (int64_t i = 0; i < M * nh * hd; ++i) {
+        CHECK(std::isfinite(o_ks10.at(i)));
+        if (std::fabs(o_ks10.at(i) - o_base.at(i)) > 1e-2f) shifted = true;
+    }
+    CHECK(shifted);
+
+    /* Invalid operands: mismatched presence, out-of-range span, bad mode, negative balance. */
+    CHECK_EQ(run("attn_prefix_self",
+                 A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                  .t(k8).t(ks).t(o_ks1).t(vs).t(spans).tnull()
+                  .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                  .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                  .s("qk", "i8").s("pv", "fp8")),
+             (int)RAD_E_INVAL);
+    T bad_sp(RAD_I32, { 2, 5 }); bad_sp.n({ 0, 99, 2, 4, 0,   0, 2, 0, 0, 1 });
+    CHECK_EQ(run("attn_prefix_self",
+                 A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                  .t(k8).t(ks).t(o_ks1).t(vs).t(bad_sp).t(bal1)
+                  .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                  .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                  .s("qk", "i8").s("pv", "fp8").i("keystone", 1)),
+             (int)RAD_E_INVAL);
+    T bad_bal(RAD_F32, { 2 }); bad_bal.f({ -0.5f, 1.0f });
+    CHECK_EQ(run("attn_prefix_self",
+                 A().t(q).t(k).t(v8).tnull().tnull().tnull().t(cu).tnull().tnull()
+                  .t(k8).t(ks).t(o_ks1).t(vs).t(spans).t(bad_bal)
+                  .i("q_len", M).i("head_dim", hd).i("gqa", 1).i("block_size", 16)
+                  .i("causal", 0).i("max_ctx", 0).s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                  .s("qk", "i8").s("pv", "fp8").i("keystone", 1)),
+             (int)RAD_E_INVAL);
+}
+
+

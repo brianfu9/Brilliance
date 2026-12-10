@@ -763,8 +763,30 @@ TEST(h3_geiru_vload_vstep_and_vsave_lint_cleanly) {
         const DitStep s_step1 = run_pass(RAD_GEN_PASS_VSTEP, 1);
         CHECK(s_step1.failure.empty());
         CHECK_EQ(s_step1.lint, (size_t)0);
-        /* The last step: re-imposed (2), then the keystone's held latent put back (2). */
-        CHECK_EQ(count_op(s_step1, "flow_mask_reimpose"), 4);
+        /* The last step: re-imposed (2), keystone restore (2), and held_video_restore (1). */
+        CHECK_EQ(count_op(s_step1, "flow_mask_reimpose"), 5);
+
+        /* Keystone Attention enabled on block 0: issues op_attn_ks with 15 operands and lints. */
+        {
+            const int32_t ks_spans[5] = { 0, 16, 0, 48, 0 };
+            const float ks_bal[1] = { 10.0f };
+            const int32_t prev_flags = vb.geiru_flags;
+            vb.geiru_flags |= 4;
+            vb.keystone_block_mask = 1ULL;
+            vb.keystone_spans_d = ks_spans;
+            vb.keystone_bal_d = ks_bal;
+            const DitStep s_ks = run_pass(RAD_GEN_PASS_VSTEP, 0);
+            if (vsa_gated_50) {
+                CHECK(!s_ks.failure.empty());
+            } else {
+                CHECK(s_ks.failure.empty());
+                CHECK_EQ(s_ks.lint, (size_t)0);
+            }
+            vb.geiru_flags = prev_flags;
+            vb.keystone_block_mask = 0;
+            vb.keystone_spans_d = nullptr;
+            vb.keystone_bal_d = nullptr;
+        }
 
         const DitStep s_vsave = run_pass(RAD_GEN_PASS_VSAVE, 2);
         CHECK(s_vsave.failure.empty());

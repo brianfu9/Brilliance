@@ -143,6 +143,9 @@ struct VideoRequest {
     int32_t              context_noise_fade = 0;    /* rad_h3::H3NoiseFade */
     bool                 context_noise_skip_first = true;
     int32_t              keystone_placement = 0;    /* rad_h3::H3KeystonePlacement */
+    float                keystone_balance = 1.0f;
+    uint64_t             keystone_block_mask = 0;
+    int32_t              keystone_take_from = 0;    /* rad_h3::H3KeystoneTakeFrom */
 };
 
 /* A request's shape under a declaration: frames, latent grid, soundtrack latents and the rows of

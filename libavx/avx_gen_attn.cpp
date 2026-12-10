@@ -48,6 +48,7 @@ constexpr int64_t kPackBudget = (int64_t)64 << 20;
 
 struct Geo {
     const RadTensor *q, *k, *v, *kv, *bt, *su, *cu, *o, *kdes, *vdes, *k8, *ks;
+    const RadTensor *ks_spans, *ks_bal;
     bool i8;
     int causal;
     int64_t hd, gqa, kvh, qh, n_seq, bs, max_blocks, bt_rs, bt_cs;
@@ -550,6 +551,8 @@ PS_BF16 void task_bf16(const Geo& g, const Seq& q, const uint8_t* pack, int64_t 
  * weights are rounded against the row's final max. */
 static int ps_pv8(const Geo& g, const RadTensor* vsc) {
     const int64_t hd = g.hd, qh = g.qh;
+    const bool pv8 = vsc != nullptr;
+    const bool has_ks = g.ks_spans != nullptr;
     AVX_PARALLEL_FOR_IF(g.rows_total * qh * hd >= AVX_PAR_MIN)
     for (int64_t idx = 0; idx < g.rows_total * qh; ++idx) {
         const int64_t h = idx % qh, r = cu_at(g.cu, 0) + idx / qh, kh = h / g.gqa;
@@ -557,10 +560,10 @@ static int ps_pv8(const Geo& g, const RadTensor* vsc) {
         while (s + 1 < g.n_seq && r >= cu_at(g.cu, s + 1)) ++s;
         const int64_t b0 = cu_at(g.cu, s), b1 = cu_at(g.cu, s + 1), i = r - b0;
         const int64_t nk = g.causal ? i + 1 : b1 - b0;
-        float* qf = scratch_f32((size_t)(3 * hd + nk));
+        float* qf = scratch_f32((size_t)((has_ks ? 6 : 3) * hd + nk));
         float* kf = qf + hd;
         float* acc = kf + hd;
-        float* sc = acc + hd;
+        float* sc = has_ks ? (acc + 4 * hd) : (acc + hd);
         for (int64_t d = 0; d < hd; ++d) qf[d] = ldt(g.q, r * g.q_rs + h * hd + d);
         float sq = 1.0f;
         if (g.i8) {
@@ -589,16 +592,60 @@ static int ps_pv8(const Geo& g, const RadTensor* vsc) {
         }
         for (int64_t d = 0; d < hd; ++d) acc[d] = 0.0f;
         float sum = 0.0f;
-        for (int64_t j = 0; j < nk; ++j) {
-            const float p = (float)std::exp((double)(sc[j] - mx));
-            sum += p;
-            const float w = e4m3_round(448.0f * p);
-            const int64_t vb = (b0 + j) * g.v_rs + kh * hd;
-            for (int64_t d = 0; d < hd; ++d) acc[d] += w * ldt(g.v, vb + d);
+        if (has_ks) {
+            const int64_t ki0 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 0));
+            const int64_t ki1 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 1));
+            const int64_t ci0 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 2));
+            const int64_t ci1 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 3));
+            const int64_t md  = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 4));
+            const float   b   = std::max(ldt(g.ks_bal, offlin(g.ks_bal, s)), 1e-6f);
+            float* accK = acc + hd;
+            float* accC = acc + 2 * hd;
+            float* accR = acc + 3 * hd;
+            for (int64_t d = 0; d < hd; ++d) accK[d] = accC[d] = accR[d] = 0.0f;
+            float sK = 0.0f, sC = 0.0f, sR = 0.0f;
+            for (int64_t j = 0; j < nk; ++j) {
+                const float p = (float)std::exp((double)(sc[j] - mx));
+                const float w = pv8 ? e4m3_round(448.0f * p) : p;
+                const int64_t vb = (b0 + j) * g.v_rs + kh * hd;
+                if (j >= ki0 && j < ki1) {
+                    sK += p;
+                    for (int64_t d = 0; d < hd; ++d) accK[d] += w * ldt(g.v, vb + d);
+                } else if (j >= ci0 && j < ci1) {
+                    sC += p;
+                    for (int64_t d = 0; d < hd; ++d) accC[d] += w * ldt(g.v, vb + d);
+                } else {
+                    sR += p;
+                    for (int64_t d = 0; d < hd; ++d) accR[d] += w * ldt(g.v, vb + d);
+                }
+            }
+            if (md == 0) {
+                const float den = b * sK + sC;
+                const float beta = den > 0.0f ? (sK + sC) / den : 1.0f;
+                for (int64_t d = 0; d < hd; ++d) acc[d] = beta * (b * accK[d] + accC[d]) + accR[d];
+                sum = sK + sC + sR;
+            } else {
+                for (int64_t d = 0; d < hd; ++d) acc[d] = b * accK[d] + accC[d] + accR[d];
+                sum = b * sK + sC + sR;
+            }
+        } else {
+            for (int64_t j = 0; j < nk; ++j) {
+                const float p = (float)std::exp((double)(sc[j] - mx));
+                sum += p;
+                const float w = pv8 ? e4m3_round(448.0f * p) : p;
+                const int64_t vb = (b0 + j) * g.v_rs + kh * hd;
+                for (int64_t d = 0; d < hd; ++d) acc[d] += w * ldt(g.v, vb + d);
+            }
         }
-        const float inv8 = sum > 0.0f ? 1.0f / (448.0f * sum) : 0.0f;
-        for (int64_t d = 0; d < hd; ++d)
-            stt(g.o, r * g.o_rs + h * hd + d, acc[d] * ldt(vsc, offlin(vsc, kh * hd + d)) * inv8);
+        if (pv8) {
+            const float inv8 = sum > 0.0f ? 1.0f / (448.0f * sum) : 0.0f;
+            for (int64_t d = 0; d < hd; ++d)
+                stt(g.o, r * g.o_rs + h * hd + d, acc[d] * ldt(vsc, offlin(vsc, kh * hd + d)) * inv8);
+        } else {
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int64_t d = 0; d < hd; ++d)
+                stt(g.o, r * g.o_rs + h * hd + d, acc[d] * inv);
+        }
     }
     return RAD_OK;
 }
@@ -649,16 +696,43 @@ AVX_KERNEL(attn_prefix_self) {
     g.ks_rs = g.i8 ? row_stride(g.ks, g.kvh) : 0;
     if (g.kv) { g.sb = g.kv->stride[0]; g.sh = g.kv->stride[1]; g.so = g.kv->stride[2]; }
     g.scale = p_f32(a, "scale", 1.0f / std::sqrt((float)g.hd));
-    /* The fp8 P.V form (libref's ref_attn_prefix_self): prefix-free, its own two-pass loop. */
+    /* The fp8 P.V and Keystone Attention forms (libref's ref_attn_prefix_self): prefix-free,
+     * two-pass loop. */
     {
         const RadTensor* vsc = a->n_t > 12 ? rad_arg_in(a, 12) : nullptr;
         const char* pv = p_str(a, "pv", "bf16");
         const bool pv8 = std::strcmp(pv, "fp8") == 0;
         if ((!pv8 && std::strcmp(pv, "bf16") != 0) || pv8 != (vsc != nullptr)) return RAD_E_INVAL;
-        if (pv8) {
+        g.ks_spans = a->n_t > 13 ? rad_arg_in(a, 13) : nullptr;
+        g.ks_bal   = a->n_t > 14 ? rad_arg_in(a, 14) : nullptr;
+        const int64_t ks_param = p_int(a, "keystone", 0);
+        if ((g.ks_spans != nullptr) != (g.ks_bal != nullptr)) return RAD_E_INVAL;
+        if (ks_param != 0 && !g.ks_spans) return RAD_E_INVAL;
+        if (g.ks_spans) {
+            if (g.kv || g.causal || g.gqa != 1 || g.kdes || g.vdes) return RAD_E_UNSUPPORTED;
+            if (g.ks_spans->dtype != RAD_I32 || g.ks_bal->dtype != RAD_F32) return RAD_E_DTYPE;
+            if (g.ks_spans->rank != 2 || g.ks_spans->shape[0] != g.n_seq ||
+                g.ks_spans->shape[1] != 5 || g.ks_bal->rank != 1 ||
+                g.ks_bal->shape[0] != g.n_seq)
+                return RAD_E_SHAPE;
+            for (int64_t s = 0; s < g.n_seq; ++s) {
+                const int64_t slen = cu_at(g.cu, s + 1) - cu_at(g.cu, s);
+                const int64_t ki0 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 0));
+                const int64_t ki1 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 1));
+                const int64_t ci0 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 2));
+                const int64_t ci1 = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 3));
+                const int64_t md  = ldi(g.ks_spans, offlin(g.ks_spans, s * 5 + 4));
+                const float   bal = ldt(g.ks_bal, offlin(g.ks_bal, s));
+                if (ki0 < 0 || ki0 > ki1 || ki1 > slen ||
+                    ci0 < 0 || ci0 > ci1 || ci1 > slen ||
+                    (md != 0 && md != 1) || !std::isfinite(bal) || bal < 0.0f)
+                    return RAD_E_INVAL;
+            }
+        }
+        if (pv8 || g.ks_spans) {
             if (g.kv || g.kdes || g.vdes) return RAD_E_UNSUPPORTED;
             g.rows_total = cu_at(g.cu, g.n_seq) - cu_at(g.cu, 0);
-            return ps_pv8(g, vsc);
+            return ps_pv8(g, pv8 ? vsc : nullptr);
         }
     }
 

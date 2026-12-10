@@ -519,6 +519,7 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    bool video_keystone_attn = false; /* rad_video_set_keystone_attn */
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};

@@ -226,7 +226,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `to_rgba8` | `M`(range) `n` `dtype` | `x` → `y` |
 | `gelu_tanh` | `M`(range) `n` `dtype` | `x` → `y` |
 | `scatter_add_rows` | `M`(range) `n` `dtype` | `v`, `idx`, `x`:inout |
-| `attn_prefix_self` | `q_len` `head_dim` `gqa` `block_size`/der `causal` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `qk`/opt `pv`/opt | `q`, `k`, `v`, `kv_cache`?, `block_table`?, `seqused`?, `cu_seqlens`, `k_descale`?, `v_descale`?, `k_i8`?, `k_scale`? → `out`, `v_scale`? |
+| `attn_prefix_self` | `q_len` `head_dim` `gqa` `block_size`/der `causal` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `qk`/opt `pv`/opt `keystone`/opt | `q`, `k`, `v`, `kv_cache`?, `block_table`?, `seqused`?, `cu_seqlens`, `k_descale`?, `v_descale`?, `k_i8`?, `k_scale`? → `out`, `v_scale`?, `ks_spans`?, `ks_balance`? |
 
 ## Audio generation
 

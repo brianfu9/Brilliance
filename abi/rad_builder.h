@@ -1733,6 +1733,10 @@ typedef struct RadVideoGenDecl {
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 
+/* Declares whether this video generator resolved single-pass Geiru Keystone Attention kernels
+ * (optional additive export; RAD_ABI_VERSION stays unchanged). Call during declare(). */
+int rad_video_set_keystone_attn(RadBuilder* b, int32_t on);
+
 /* ================================================================== the shape generator */
 /* A program that makes a 3-D shape from one picture: an image encoder reads the picture, a
  * denoiser steps a set of latent rows by flow matching, guided against an unconditioned branch,

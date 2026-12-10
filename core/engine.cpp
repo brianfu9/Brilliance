@@ -7577,6 +7577,7 @@ int Engine::run_server() {
         in.image_crf = vd.image_crf;
         in.length_head = vd.duration_out != RAD_NULL_HANDLE;
         in.can_latent = vd.latent_out != RAD_NULL_HANDLE;
+        in.can_keystone_attn = in.can_latent && pg.video_keystone_attn;
         in.decoders = pg.vgen_str.decoders;
         in.decoder_max_area = pg.vgen_str.decoder_max_area;
         if (in.image_cond && in.image_crf > 0 && !mm::h264_roundtrip_available())

@@ -36,7 +36,7 @@ namespace detail {
 enum { V_TOK, V_POS, V_CU, V_ROPE, V_GEOM, V_SCHED, V_TV, V_TA, V_SEED, V_LANE, V_FIRST,
        V_SEG, V_MOD, V_LAT, V_UP, V_MMROW, V_ENCPIX, V_ENCCRD, V_ENCCU, V_ENCPX, V_ENCSM,
        V_ENCG, V_IMG, V_GUIDE, V_PREV_VLAT, V_PREV_ALAT, V_KEY_VLAT, V_VMASK, V_AMASK,
-       V_GEIRU_TEFF, V_GEIRU_MD, V_REG_N };
+       V_GEIRU_TEFF, V_GEIRU_MD, V_KS_SPANS, V_KS_BAL, V_REG_N };
 
 /* A step's packed sequence with references in (rad_arch_video_pack). */
 struct VideoPack {
@@ -144,7 +144,8 @@ private:
            R_PREV_VLAT = detail::V_PREV_VLAT, R_PREV_ALAT = detail::V_PREV_ALAT,
            R_KEY_VLAT = detail::V_KEY_VLAT, R_VMASK = detail::V_VMASK,
            R_AMASK = detail::V_AMASK, R_GEIRU_TEFF = detail::V_GEIRU_TEFF,
-           R_GEIRU_MD = detail::V_GEIRU_MD, R_N = detail::V_REG_N };
+           R_GEIRU_MD = detail::V_GEIRU_MD, R_KS_SPANS = detail::V_KS_SPANS,
+           R_KS_BAL = detail::V_KS_BAL, R_N = detail::V_REG_N };
 
     void fini_extra();
     const RadBatch* pick_pass_locked(int step);

@@ -805,6 +805,8 @@ struct VideoGenInfo {
     bool    length_head = false;
     /* Latent save/carry (RadVideoGenDecl::latent_out): H3 .h3lat binary carry + save. */
     bool    can_latent = false;
+    /* Single-pass Geiru Keystone Attention (rad_video_set_keystone_attn). */
+    bool    can_keystone_attn = false;
     /* The decoders a request may name, the default first, and each one's largest frame in pixels
      * (RadVideoGenDecl::decoders); empty for a model with one. */
     std::vector<std::string> decoders;

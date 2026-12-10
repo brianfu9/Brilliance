@@ -721,7 +721,7 @@ static int halo_attn_ps(const void* q, const void* k, const void* k8, const floa
 
 // ============================================================== the plugin ABI entry points
 enum { PS_Q = 0, PS_K, PS_V, PS_KV, PS_BT, PS_USED, PS_CU, PS_KDES, PS_VDES, PS_K8, PS_KS,
-       PS_OUT, PS_VS };
+       PS_OUT, PS_VS, PS_KSPANS, PS_KBAL };
 
 extern "C" int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     const RadTensor* q  = halo_opt(a, PS_Q);
@@ -737,6 +737,11 @@ extern "C" int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
      * three or none: without them the op is self attention over each sequence's rows. */
     const bool pre = kv != nullptr;
     if (pre != (bt != nullptr) || pre != (su != nullptr)) return HALO_NO(RAD_E_INVAL);
+    const RadTensor* ksp  = a->n_t > PS_KSPANS ? halo_opt(a, PS_KSPANS) : nullptr;
+    const RadTensor* kbal = a->n_t > PS_KBAL ? halo_opt(a, PS_KBAL) : nullptr;
+    if ((ksp != nullptr) != (kbal != nullptr)) return HALO_NO(RAD_E_INVAL);
+    if (halo_geti_or(a, "keystone", 0) != 0 || ksp != nullptr)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     if (halo_opt(a, PS_KDES) || halo_opt(a, PS_VDES)) return HALO_NO(RAD_E_UNSUPPORTED);
     if ((pre && kv->dtype != RAD_BF16) || q->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
     /* The fp8 P.V form (`pv` "fp8"): `v` as E4M3 codes [tokens, kv_heads * head_dim] and their

@@ -628,8 +628,13 @@ void Builder::resolve_bands(OpInfo& oi) {
      * goes to the bf16 GEMM instead of being refused by the fp8 one, and one declaration serves a
      * checkpoint and its quantised container. Hookless host rows are libref, which reads
      * canonically and is gated elsewhere. */
+    long long ks_val = 0;
+    const bool need_ks_cap = oi.op == "attn_prefix_self" && oi.base.get_i("keystone", &ks_val) &&
+                             ks_val != 0;
     const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& g) -> std::string {
         const RadKernelInfo* ki = r.info;
+        if (need_ks_cap && (!ki || !(ki->capabilities & RAD_KERNEL_CAP_KEYSTONE_ATTN)))
+            return "kernel does not advertise RAD_KERNEL_CAP_KEYSTONE_ATTN";
         for (size_t wi = 0; wi < oi.weights.size(); ++wi) {
             const rad_weight h = oi.weights[wi];
             if (h == 0 || h >= prog_.weights.size()) continue;
@@ -645,7 +650,7 @@ void Builder::resolve_bands(OpInfo& oi) {
         return std::string();
     };
     oi.bands = reg_.build_bands(oi.op, oi.ranged_key, oi.range_lo, oi.range_hi, oi.base,
-                                oi.weights.empty() ? nullptr : &accept);
+                                (oi.weights.empty() && !need_ks_cap) ? nullptr : &accept);
 
     if (oi.bands.empty()) {
         /* No rows for this op at all; add one band so the miss report names it. */
@@ -2109,6 +2114,15 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     return RAD_OK;
 }
 
+int Builder::video_set_keystone_attn(int32_t on) {
+    if (finished_) {
+        err(RAD_E_STATE, "video_set_keystone_attn after declare finished");
+        return RAD_E_STATE;
+    }
+    prog_.video_keystone_attn = (on != 0);
+    return RAD_OK;
+}
+
 /* The shape generator (rad_declare_shape_generator). Checked here rather than at the first request:
  * the picture's geometry, the sampler, the grid and the field's buffer, which the core reads back
  * after every query pass. */
@@ -3197,6 +3211,11 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);
+}
+
+int rad_video_set_keystone_attn(RadBuilder* b, int32_t on) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_set_keystone_attn(on);
 }
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {

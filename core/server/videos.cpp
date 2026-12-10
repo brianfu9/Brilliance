@@ -285,6 +285,7 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_shift"]       = info.shift_video;
     if (info.channels > 0) caps["video_audio_shift"] = info.shift_audio;
     if (info.can_latent) caps["video_latent_io"] = true;
+    if (info.can_latent && info.can_keystone_attn) caps["video_keystone_attention"] = true;
 }
 
 HttpResponse Server::handle_video_create(const HttpRequest& req) {
@@ -923,22 +924,41 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         return bad(r->save_latent ? "save_latent"
                    : !r->prev_latent_bytes.empty() ? "prev_latent" : "keystone_latent",
                    "this model does not save or carry latents");
-    /* Keystone ATTENTION (a keystone-weighted softmax in some blocks) is not in this build; the
-     * keystone LOCK (keystone_latent / keystone_latent_job, keystone_placement) is. */
+    /* Geiru Keystone Attention (keystone_balance, keystone_blocks, keystone_take_from). */
+    r->keystone_balance = 1.0f;
+    r->keystone_block_mask = rad_h3::kGeiruLightingBlockMask;
+    r->keystone_take_from = rad_h3::H3_KEYSTONE_TAKE_CONTEXT_SLICE;
+    if (has(body, "keystone_balance")) {
+        double v = 0;
+        if (!number(body["keystone_balance"], &v) || !std::isfinite(v) || v < 0.0 || v > 1000.0)
+            return bad("keystone_balance", "expected a finite number in [0, 1000]");
+        r->keystone_balance = (float)v;
+    }
+    if (has(body, "keystone_blocks")) {
+        if (!body["keystone_blocks"].is_string())
+            return bad("keystone_blocks", "expected a block specification string");
+        const std::string s = body["keystone_blocks"].get<std::string>();
+        if (!rad_h3::parse_keystone_blocks(s.c_str(), &r->keystone_block_mask))
+            return bad("keystone_blocks", "invalid keystone_blocks specification");
+    }
+    if (has(body, "keystone_take_from")) {
+        if (!body["keystone_take_from"].is_string())
+            return bad("keystone_take_from", "expected context_slice or whole_pie");
+        const std::string s = body["keystone_take_from"].get<std::string>();
+        if (!rad_h3::parse_keystone_take_from(s.c_str(), &r->keystone_take_from))
+            return bad("keystone_take_from", "expected context_slice or whole_pie");
+    }
     {
-        bool attn = has(body, "keystone_blocks") || has(body, "keystone_take_from");
-        if (has(body, "keystone_balance")) {
-            double v = 0;
-            if (!number(body["keystone_balance"], &v) || !std::isfinite(v) || v < 0.0)
-                return bad("keystone_balance", "expected a non-negative number");
-            attn = attn || v > 1.0;
-        }
-        if (attn)
-            return bad(has(body, "keystone_blocks") ? "keystone_blocks"
-                       : has(body, "keystone_take_from") ? "keystone_take_from"
-                                                         : "keystone_balance",
-                       "keystone attention (keystone_balance > 1, keystone_blocks, "
-                       "keystone_take_from) is not in this build");
+        const bool ks_requested = !r->keystone_latent_bytes.empty() &&
+                                  r->degradation_protection &&
+                                  r->keystone_placement != rad_h3::H3_KEYSTONE_PLACE_NONE &&
+                                  std::fabs(r->keystone_balance - 1.0f) >= 1e-6f &&
+                                  r->keystone_block_mask != 0;
+        if (ks_requested && !info.can_keystone_attn)
+            return bad(has(body, "keystone_balance") ? "keystone_balance"
+                       : has(body, "keystone_blocks") ? "keystone_blocks"
+                                                      : "keystone_take_from",
+                       "keystone attention is not supported by this model");
     }
     bool seed_given = false;
     if (has(body, "seed")) {

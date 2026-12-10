@@ -64,7 +64,7 @@ __device__ __forceinline__ uint2 ps_q8x8(uint4 u, float inv) {
                       ps_q8x4(ps_lo(u.z), ps_hi(u.z), ps_lo(u.w), ps_hi(u.w), inv));
 }
 
-template<int HD, int GQA, int NQB, int TILE, bool I8, bool PV8>
+template<int HD, int GQA, int NQB, int TILE, bool I8, bool PV8, bool KS = false>
 __global__ __launch_bounds__(NQB * GQA * 32)
 void r4d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
                         const int8_t* __restrict__ gk8, const float* __restrict__ gks,
@@ -76,8 +76,11 @@ void r4d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
                         float scale, int causal, int q_ld, int k_ld, int k8_ld, int ks_ld,
                         int v_ld, int o_ld, const float* __restrict__ gvs,
                         const int* __restrict__ modes, const float* __restrict__ biases,
-                        int total_q)
+                        int total_q,
+                        const int* __restrict__ ks_spans = nullptr,
+                        const float* __restrict__ ks_bal = nullptr)
 {
+    static_assert(!KS || (PV8 && GQA == 1), "KS requires PV8 and GQA == 1");
     typedef DT16<0> D;
     typedef D::frag frag16;
     typedef typename std::conditional<I8, v2i_ps, frag16>::type qfrag;
@@ -139,6 +142,21 @@ void r4d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
                 first > last || last > end ||
                 (biases[sequence] != -INFINITY &&
                  (!isfinite(biases[sequence]) || fabsf(biases[sequence]) > 16.0f))) return;
+        }
+    }
+    if constexpr (KS) {
+        if (!ks_spans || !ks_bal) return;
+        for (int sequence = 0; sequence < num_seqs; ++sequence) {
+            const int64_t begin = cu[sequence], end = cu[sequence + 1];
+            const int64_t length = end - begin;
+            const int ki0_s = ks_spans[5 * sequence + 0], ki1_s = ks_spans[5 * sequence + 1];
+            const int ci0_s = ks_spans[5 * sequence + 2], ci1_s = ks_spans[5 * sequence + 3];
+            const int md_s  = ks_spans[5 * sequence + 4];
+            const float bal_s = ks_bal[sequence];
+            if (begin < 0 || begin >= end || end > total_q ||
+                ki0_s < 0 || ki0_s > ki1_s || ki1_s > length ||
+                ci0_s < 0 || ci0_s > ci1_s || ci1_s > length ||
+                (md_s != 0 && md_s != 1) || !isfinite(bal_s) || bal_s < 0.0f) return;
         }
     }
     int seq = -1, q0 = 0;
@@ -230,6 +248,253 @@ void r4d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
     };
 
     const int ntp = (P + TILE - 1) / TILE, nts = (ke + TILE - 1) / TILE;
+    if constexpr (KS) {
+        /* Unboosted 3-phase Geiru Keystone Attention over PV8:
+         *   Phase 1 (K): accumulate unboosted acc and lK over [ki0, ki1), then acc *= b.
+         *   Phase 2 (C): accumulate acc and lC over [ci0, ci1) \ [ki0, ki1), rescaling lK & lC.
+         *   Boundary:    context_slice (mode 0) -> reduce lK/lC via swap16, acc *= beta, l_i = lK + lC;
+         *                whole_pie     (mode 1) -> l_i = b * lK + lC.
+         *   Phase 3 (R): accumulate remaining keys outside K U C into acc and l_i; m_ref stays
+         *                unboosted throughout so Rest E4M3 weights lose zero dynamic range. */
+        const int ki0 = ks_spans[5 * seq + 0], ki1 = ks_spans[5 * seq + 1];
+        const int ci0 = ks_spans[5 * seq + 2], ci1 = ks_spans[5 * seq + 3];
+        const int ks_mode = ks_spans[5 * seq + 4];
+        const float b_ks = fmaxf(ks_bal[seq], 1e-6f);
+
+        auto run_ks_tile = [&](int k0, int phase, float& l_target, float* l_other) {
+            uint4 kr[KP], vr0;
+            float ksr = 0.0f;
+            if constexpr (I8) {
+                #pragma unroll
+                for (int p = 0; p < K8P; ++p) {
+                    const int i = tid + p * NTHR;
+                    if ((TILE * K8G) % NTHR == 0 || i < TILE * K8G) {
+                        const int key = i / K8G, gg = i % K8G;
+                        const int kk = (k0 + key < ke) ? k0 + key : ke - 1;
+                        kr[p] = *(const uint4*)(gk8 + (long long)(ks0 + kk) * k8_ld +
+                                                (long long)kvh * HD + gg * 16);
+                    }
+                }
+                if (tid < TILE) {
+                    const int kk = (k0 + tid < ke) ? k0 + tid : ke - 1;
+                    ksr = gks[(long long)(ks0 + kk) * ks_ld + kvh];
+                }
+            } else {
+                #pragma unroll
+                for (int p = 0; p < KP; ++p) {
+                    const int i = tid + p * NTHR;
+                    if (KITEMS % NTHR == 0 || i < KITEMS) {
+                        const int key = i / DG, gg = i % DG;
+                        const int kk = (k0 + key < ke) ? k0 + key : ke - 1;
+                        kr[p] = *(const uint4*)(kbase + (long long)(ks0 + kk) * k_ld + gg * 8);
+                    }
+                }
+            }
+            {
+                const int kk0 = k0 + (lgi / DG8) * 8 + vj;
+                const int kk = (kk0 < ke) ? kk0 : ke - 1;
+                const uint8_t* v8 = (const uint8_t*)gv + (long long)(ks0 + kk) * v_ld +
+                                    (long long)kvh * HD;
+                vr0 = __builtin_bit_cast(uint4, load_tr_b128(v8 + (lgi % DG8) * 16));
+            }
+            lds_barrier();
+            {
+                const int row = (lgi % DG8) * 16 + 2 * vj, col = (lgi / DG8) * 8;
+                *(uint2*)&sV8[row * VSTR8 + col] =
+                    make_uint2(__builtin_amdgcn_perm(vr0.y, vr0.x, 0x06040200u),
+                               __builtin_amdgcn_perm(vr0.w, vr0.z, 0x06040200u));
+                *(uint2*)&sV8[(row + 1) * VSTR8 + col] =
+                    make_uint2(__builtin_amdgcn_perm(vr0.y, vr0.x, 0x07050301u),
+                               __builtin_amdgcn_perm(vr0.w, vr0.z, 0x07050301u));
+            }
+            if constexpr (I8) {
+                #pragma unroll
+                for (int p = 0; p < K8P; ++p) {
+                    const int i = tid + p * NTHR;
+                    if ((TILE * K8G) % NTHR == 0 || i < TILE * K8G) {
+                        int8_t* d = &sK8[(i / K8G) * KSTR8 + (i % K8G) * 16];
+                        *(uint2*)d       = make_uint2(kr[p].x, kr[p].y);
+                        *(uint2*)(d + 8) = make_uint2(kr[p].z, kr[p].w);
+                    }
+                }
+                if (tid < TILE) sKs[tid] = ksr;
+            } else {
+                #pragma unroll
+                for (int p = 0; p < KP; ++p) {
+                    const int i = tid + p * NTHR;
+                    if (KITEMS % NTHR == 0 || i < KITEMS)
+                        *(uint4*)&sK[(i / DG) * KSTR + (i % DG) * 8] = kr[p];
+                }
+            }
+            lds_barrier();
+
+            float sc[MT][8];
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt += (I8 ? 2 : 1)) {
+                if constexpr (I8) {
+                    v8i_ps s0 = (v8i_ps){0, 0, 0, 0, 0, 0, 0, 0}, s1 = s0;
+                    const int8_t* r0 = &sK8[(mt * 16 + c) * KSTR8] + 8 * h;
+                    const int8_t* r1 = r0 + 16 * KSTR8;
+                    #pragma unroll
+                    for (int t0 = 0; t0 < NKS; t0 += 4) {
+                        v2i_ps k0f[4], k1f[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint2 u0 = *(const uint2*)(r0 + 16 * (t0 + j));
+                            const uint2 u1 = *(const uint2*)(r1 + 16 * (t0 + j));
+                            k0f[j] = (v2i_ps){ (int)u0.x, (int)u0.y };
+                            k1f[j] = (v2i_ps){ (int)u1.x, (int)u1.y };
+                        }
+                        sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            s0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                true, k0f[j], true, qf[t0 + j], s0, false);
+                            s1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                                true, k1f[j], true, qf[t0 + j], s1, false);
+                        }
+                    }
+                    #pragma unroll
+                    for (int b2 = 0; b2 < 2; ++b2) {
+                        const float4 ka = *(const float4*)&sKs[(mt + b2) * 16 + 8 * h];
+                        const float4 kb = *(const float4*)&sKs[(mt + b2) * 16 + 8 * h + 4];
+                        const float ks8[8] = { ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w };
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e)
+                            sc[mt + b2][e] = (float)(b2 ? s1[e] : s0[e]) * ks8[e];
+                    }
+                } else {
+                    v8f s = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+                    const uint16_t* kr2 = &sK[(mt * 16 + c) * KSTR] + 8 * h;
+                    #pragma unroll
+                    for (int t0 = 0; t0 < NKS; t0 += 4) {
+                        frag16 kf[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint4 u = *(const uint4*)(kr2 + 16 * (t0 + j));
+                            kf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
+                        }
+                        sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) s = D::wmma(kf[j], qf[t0 + j], s);
+                    }
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) sc[mt][e] = s[e];
+                }
+            }
+
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int kq0 = k0 + mt * 16 + 8 * h;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int key = kq0 + e;
+                    const bool in_k = key >= ki0 && key < ki1;
+                    const bool in_c = key >= ci0 && key < ci1;
+                    const bool ok = (key < ke) && (phase == 0 ? in_k
+                                                   : phase == 1 ? (in_c && !in_k)
+                                                                : (!in_k && !in_c));
+                    sc[mt][e] = ok ? sc[mt][e] : -INFINITY;
+                }
+            }
+
+            float smax = sc[0][0];
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) smax = fmaxf(smax, sc[mt][e]);
+            if (wave_any(smax > m_ref)) {
+                const float rmax  = fmaxf(smax, swap16(smax));
+                const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+                const float alpha = ex2(I8 ? (m_ref - mnew) * qs : m_ref - mnew);
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t)
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[t][e] *= alpha;
+                l_target *= alpha;
+                if (l_other) *l_other *= alpha;
+                m_ref = mnew;
+            }
+
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                float x[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float d = sc[mt][e] - m_ref;
+                    x[e] = ex2(I8 ? __builtin_fmaf(d, qs, kPsLog448) : d + kPsLog448);
+                }
+                l_target += ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
+                int w0 = __builtin_amdgcn_cvt_pk_fp8_f32(x[0], x[1], __builtin_bit_cast(int, x[0]),
+                                                         false);
+                w0 = __builtin_amdgcn_cvt_pk_fp8_f32(x[2], x[3], w0, true);
+                int w1 = __builtin_amdgcn_cvt_pk_fp8_f32(x[4], x[5], __builtin_bit_cast(int, x[4]),
+                                                         false);
+                w1 = __builtin_amdgcn_cvt_pk_fp8_f32(x[6], x[7], w1, true);
+                const v2i_ps p8 = (v2i_ps){ w0, w1 };
+                const uint8_t* vr2 = &sV8[c * VSTR8 + mt * 16 + 8 * h];
+                #pragma unroll
+                for (int t0 = 0; t0 < NKS; t0 += 4) {
+                    v2i_ps vf[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint2 u = *(const uint2*)(vr2 + (t0 + j) * 16 * VSTR8);
+                        vf[j] = (v2i_ps){ (int)u.x, (int)u.y };
+                    }
+                    sched_barrier();
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[t0 + j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+                            vf[j], p8, acc[t0 + j]);
+                }
+            }
+        };
+
+        float lK = 0.0f, lC = 0.0f;
+        /* Phase 1: K tiles [ki0, ki1), unboosted, then scale acc *= b_ks once in FP32. */
+        if (ki0 < ki1) {
+            for (int k0 = (ki0 / TILE) * TILE; k0 < ki1; k0 += TILE)
+                run_ks_tile(k0, 0, lK, nullptr);
+            #pragma unroll
+            for (int t = 0; t < NKS; ++t)
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[t][e] *= b_ks;
+        }
+        /* Phase 2: C tiles [ci0, ci1) excluding K. */
+        if (ci0 < ci1) {
+            for (int k0 = (ci0 / TILE) * TILE; k0 < ci1; k0 += TILE) {
+                const int kend = min(k0 + TILE, ke);
+                if (ki0 < ki1 && k0 >= ki0 && kend <= ki1) continue;
+                run_ks_tile(k0, 1, lC, &lK);
+            }
+        }
+        /* Boundary between K U C and Rest. */
+        if (ks_mode == 0) {
+            const float tK = lK + swap16(lK);
+            const float tC = lC + swap16(lC);
+            const float den = b_ks * tK + tC;
+            const float beta = (den > 0.0f) ? (tK + tC) / den : 1.0f;
+            #pragma unroll
+            for (int t = 0; t < NKS; ++t)
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[t][e] *= beta;
+            l_i = lK + lC;
+        } else {
+            l_i = b_ks * lK + lC;
+        }
+        /* Phase 3: Rest tiles outside K U C. */
+        for (int k0 = 0; k0 < ke; k0 += TILE) {
+            const int kend = min(k0 + TILE, ke);
+            bool all_covered = (ki0 < ki1 && k0 >= ki0 && kend <= ki1) ||
+                               (ci0 < ci1 && k0 >= ci0 && kend <= ci1);
+            if (!all_covered && ki0 < ki1 && ci0 < ci1) {
+                const int u0 = min(ki0, ci0), u1 = max(ki1, ci1);
+                if (max(ki0, ci0) <= min(ki1, ci1) && k0 >= u0 && kend <= u1) all_covered = true;
+            }
+            if (all_covered) continue;
+            run_ks_tile(k0, 2, l_i, nullptr);
+        }
+    } else
     for (int ti = 0; ti < ntp + nts; ++ti) {
         const bool pre = ti < ntp;
         const int k0 = pre ? ti * TILE : (ti - ntp) * TILE;
@@ -631,24 +896,25 @@ void r4d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
     }
 }
 
-template<int HD, int GQA, int NQB, int TILE, bool I8, bool PV8>
+template<int HD, int GQA, int NQB, int TILE, bool I8, bool PV8, bool KS = false>
 static int r4d_attn_ps_launch(const void* q, const void* k, const void* k8, const float* ks,
                               const void* v, void* o, const int* cu, const int* cuk,
                               const int* used, const int* bt, int bt_pitch, const void* kvc,
                               int num_seqs, int max_q, int n_head_kv, float scale, int causal,
                               int q_ld, int k_ld, int k8_ld, int ks_ld, int v_ld, int o_ld,
                               const float* vs, hipStream_t s, const int* modes = nullptr,
-                              const float* biases = nullptr)
+                              const float* biases = nullptr, const int* ks_spans = nullptr,
+                              const float* ks_bal = nullptr)
 {
     constexpr int BQ = NQB * 16;
     // At most total / BQ full blocks plus one partial block per sequence.
     dim3 grid((unsigned)(((int64_t)max_q + BQ - 1) / BQ + num_seqs), n_head_kv, 1);
-    hipLaunchKernelGGL((r4d_attn_ps_kernel<HD, GQA, NQB, TILE, I8, PV8>), grid,
+    hipLaunchKernelGGL((r4d_attn_ps_kernel<HD, GQA, NQB, TILE, I8, PV8, KS>), grid,
                        dim3(NQB * GQA * 32), 0, s,
                        (const uint16_t*)q, (const uint16_t*)k, (const int8_t*)k8, ks,
                        (const uint16_t*)v, (uint16_t*)o, cu, cuk, num_seqs, used, bt, bt_pitch,
                        (const uint16_t*)kvc, n_head_kv, scale, causal, q_ld, k_ld, k8_ld, ks_ld,
-                       v_ld, o_ld, vs, modes, biases, max_q);
+                       v_ld, o_ld, vs, modes, biases, max_q, ks_spans, ks_bal);
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
@@ -666,7 +932,8 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
                        float scale, int causal, int q_ld, int k_ld, int k8_ld, int ks_ld,
                        int v_ld, int o_ld, hipStream_t s, const float* vs = nullptr,
                        const int* cuk = nullptr, const int* modes = nullptr,
-                       const float* biases = nullptr)
+                       const float* biases = nullptr, const int* ks_spans = nullptr,
+                       const float* ks_bal = nullptr)
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
@@ -702,6 +969,18 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
      * not fit L2; 128 rows per workgroup gave 66 TFLOP/s, 256 gave 111, 512 gave 102. */
     if (vs) {
         if (gqa != 1 || used || bt || kvc || (v_ld & 15) || ((uintptr_t)v & 15)) return -1;
+        if (ks_spans) {
+            if (causal || !ks_bal) return -1;
+            if (k8)
+                return r4d_attn_ps_launch<128, 1, 16, 64, true, true, true>(
+                    q, k, k8, ks, v, o, cu, cuk, used, bt, bt_pitch, kvc, num_seqs, max_q,
+                    n_head_kv, scale, causal, q_ld, k_ld, k8_ld, ks_ld, v_ld, o_ld, vs, s,
+                    nullptr, nullptr, ks_spans, ks_bal);
+            return r4d_attn_ps_launch<128, 1, 16, 64, false, true, true>(
+                q, k, k8, ks, v, o, cu, cuk, used, bt, bt_pitch, kvc, num_seqs, max_q, n_head_kv,
+                scale, causal, q_ld, k_ld, k8_ld, ks_ld, v_ld, o_ld, vs, s, nullptr, nullptr,
+                ks_spans, ks_bal);
+        }
         if (k8)
             return r4d_attn_ps_launch<128, 1, 16, 64, true, true>(
                 q, k, k8, ks, v, o, cu, cuk, used, bt, bt_pitch, kvc, num_seqs, max_q, n_head_kv,
@@ -727,7 +1006,7 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
 
 // ============================================================== the plugin ABI entry points
 enum { PS_Q = 0, PS_K, PS_V, PS_KV, PS_BT, PS_USED, PS_CU, PS_KDES, PS_VDES, PS_K8, PS_KS,
-       PS_OUT, PS_VS };
+       PS_OUT, PS_VS, PS_KSPANS, PS_KBAL };
 
 extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     const RadTensor* q  = r4d_opt(a, PS_Q);
@@ -800,15 +1079,32 @@ extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
             return R4D_NO(RAD_E_STRIDE);
         if (r4d_numel(vs) < hk * hd) return R4D_NO(RAD_E_SHAPE);
     }
+    const RadTensor* ksp  = a->n_t > PS_KSPANS ? r4d_opt(a, PS_KSPANS) : nullptr;
+    const RadTensor* kbal = a->n_t > PS_KBAL ? r4d_opt(a, PS_KBAL) : nullptr;
+    const long long ks_param = r4d_geti_or(a, "keystone", 0);
+    if ((ksp != nullptr) != (kbal != nullptr)) return R4D_NO(RAD_E_INVAL);
+    if (ks_param != 0 && !ksp) return R4D_NO(RAD_E_INVAL);
+    const int causal = (int)r4d_geti_or(a, "causal", 0);
+    if (ksp) {
+        if (!pv8 || pre || causal != 0 || gqa != 1 || hd != 128)
+            return R4D_NO(RAD_E_UNSUPPORTED);
+        if (ksp->dtype != RAD_I32 || kbal->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        if (!r4d_contig(ksp) || !r4d_contig(kbal) ||
+            ksp->rank != 2 || ksp->shape[0] != num_seqs || ksp->shape[1] != 5 ||
+            kbal->rank != 1 || kbal->shape[0] != num_seqs)
+            return R4D_NO(RAD_E_SHAPE);
+    }
     const float scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)hd));
     const int e = r4d_attn_ps(q->data, k->data, k8 ? k8->data : nullptr,
                               ks ? (const float*)ks->data : nullptr, v->data, o->data,
                               (const int*)cu->data, pre ? (const int*)su->data : nullptr,
                               pre ? (const int*)bt->data : nullptr, (int)bt_pitch,
                               pre ? kv->data : nullptr, num_seqs, (int)mq, (int)nh, (int)hk, (int)hd,
-                              scale, (int)r4d_geti_or(a, "causal", 0), (int)q_ld, (int)k_ld,
+                              scale, causal, (int)q_ld, (int)k_ld,
                               (int)k8_ld, (int)ks_ld, (int)v_ld, (int)o_ld, (hipStream_t)s,
-                              pv8 ? (const float*)vs->data : nullptr);
+                              pv8 ? (const float*)vs->data : nullptr, nullptr, nullptr, nullptr,
+                              ksp ? (const int*)ksp->data : nullptr,
+                              kbal ? (const float*)kbal->data : nullptr);
     if (e == -1 || e == -2) return R4D_NO(RAD_E_SHAPE);
     if (e == 0) return RAD_OK;
     return R4D_NO(e == -3 ? RAD_E_STRIDE : e <= -100 ? RAD_E_DEVICE : RAD_E_SHAPE);

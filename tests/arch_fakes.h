@@ -634,6 +634,11 @@ extern "C" int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {
     b->encoder_name = d->name;
     return RAD_OK;
 }
+extern "C" int rad_video_set_keystone_attn(RadBuilder* b, int32_t on) {
+    (void)b;
+    (void)on;
+    return RAD_OK;
+}
 
 /* -------------------------------------------------------------------- model metadata */
 extern "C" long long rad_meta_geti(const RadModelMeta* m, const char* key, long long dflt) {

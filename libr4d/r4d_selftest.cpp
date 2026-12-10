@@ -17115,6 +17115,225 @@ void dense_pv8_refusals(const Plugin& pl) {
        "rc " + std::to_string(rc));
 }
 
+/* Exact CPU oracle for Keystone Attention over fp8 P.V (same quantized scores/values as attn_ref). */
+void attn_ref_ks(const Opd& q, const Opd& k, const Opd& v, int64_t s0, int64_t slen, int64_t r,
+                 int64_t h, double scale, int ki0, int ki1, int ci0, int ci1, int mode, double bal,
+                 float* out, const KQ8* kq, const ColQ8* vq) {
+    const double b = std::max(bal, 1e-6);
+    std::vector<double> sc((size_t)slen);
+    double mx = -1e300;
+    float xq[kHd], cq[kHd], sq = 1.0f;
+    if (kq) {
+        for (int64_t e = 0; e < kHd; ++e) xq[e] = q.at(r, h, e);
+        sq = q8_row(xq, kHd, cq);
+    }
+    for (int64_t j = 0; j < slen; ++j) {
+        const int64_t key = s0 + j;
+        if (kq) {
+            const float* ck = &kq->codes[(size_t)(key * kq->ld + h * kHd)];
+            float acc = 0.0f;
+            for (int64_t e = 0; e < kHd; ++e) acc += cq[e] * ck[e];
+            sc[(size_t)j] = (double)(acc * sq * kq->scales[(size_t)(key * kq->nh + h)] * (float)scale);
+        } else {
+            double d = 0;
+            for (int64_t e = 0; e < kHd; ++e) d += (double)q.at(r, h, e) * k.at(key, h, e);
+            sc[(size_t)j] = d * scale;
+        }
+        mx = std::max(mx, sc[(size_t)j]);
+    }
+    double sK = 0.0, sC = 0.0, sR = 0.0;
+    double aK[kHd] = {}, aC[kHd] = {}, aR[kHd] = {};
+    for (int64_t j = 0; j < slen; ++j) {
+        const float pj = (float)std::exp(sc[(size_t)j] - mx);
+        const double w = rad_fp8e4m3_to_f32(rad_f32_to_fp8e4m3(448.0f * pj));
+        const int64_t key = s0 + j;
+        const bool in_k = j >= ki0 && j < ki1;
+        const bool in_c = !in_k && j >= ci0 && j < ci1;
+        if (in_k) {
+            sK += pj;
+            for (int64_t e = 0; e < kHd; ++e) aK[e] += w * vq->codes[(size_t)(key * vq->ld + h * kHd + e)];
+        } else if (in_c) {
+            sC += pj;
+            for (int64_t e = 0; e < kHd; ++e) aC[e] += w * vq->codes[(size_t)(key * vq->ld + h * kHd + e)];
+        } else {
+            sR += pj;
+            for (int64_t e = 0; e < kHd; ++e) aR[e] += w * vq->codes[(size_t)(key * vq->ld + h * kHd + e)];
+        }
+    }
+    const double den = b * sK + sC;
+    const double beta = (mode == 0 && den > 0.0) ? (sK + sC) / den : 1.0;
+    const double sum = (mode == 0) ? (sK + sC + sR) : (b * sK + sC + sR);
+    for (int64_t e = 0; e < kHd; ++e) {
+        const double num = (mode == 0) ? (beta * (b * aK[e] + aC[e]) + aR[e])
+                                       : (b * aK[e] + aC[e] + aR[e]);
+        out[e] = sum > 0.0 ? (float)(num * vq->scales[(size_t)(h * kHd + e)] / (448.0 * sum)) : 0.0f;
+    }
+}
+
+void keystone_case(const Plugin& pl, std::vector<int32_t> cu, std::vector<int32_t> spans,
+                   std::vector<float> bals, int64_t nh, int64_t stride, bool i8, bool tiny_q,
+                   const char* tag) {
+    const char* name = "attn_prefix_self_h128_bf16_ks";
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const int64_t R = cu.back(), S = (int64_t)cu.size() - 1, W = nh * kHd, ld = 3 * W + 64;
+    std::vector<float> qkv = randv((size_t)(R * ld), 1.5f);
+    if (tiny_q) {
+        for (int64_t e = 0; e < W; ++e) qkv[(size_t)e] = 1e-4f * (float)((e % 3) + 1);
+    }
+    void* d = up_bf16(qkv);
+    auto col = [&](int64_t which) {
+        RadTensor t = T((uint16_t*)d + which * W, RAD_BF16, { R, W });
+        t.stride[0] = ld;
+        return t;
+    };
+    const Opd qo{ &qkv, 0, ld }, ko{ &qkv, W, ld }, vo{ &qkv, 2 * W, ld };
+    void* dout = dalloc((size_t)(R * W) * 2);
+    RadTensor none = T(nullptr, RAD_BF16, { 1 });
+    absent(none);
+    KQ8 kq;
+    ColQ8 vq = make_vq8(vo, R, W);
+    RadTensor tv8 = T(vq.dcode, RAD_F8E4M3, { R, W });
+    tv8.stride[0] = vq.ld;
+    std::vector<RadTensor> ts = { col(0), col(1), tv8, none, none, none,
+                                  T(up_i32(cu), RAD_I32, { S + 1 }), none, none, none, none,
+                                  T(dout, RAD_BF16, { R, W }), T(vq.dscale, RAD_F32, { W }),
+                                  T(up_i32(spans), RAD_I32, { S, 5 }),
+                                  T(up_f32(bals), RAD_F32, { S }) };
+    std::vector<RadParam> ps = { PI("q_len", R), PI("head_dim", kHd), PI("gqa", 1),
+                                 PI("block_size", 16), PI("causal", 0), PS("q_dtype", "bf16"),
+                                 PS("kv_dtype", "bf16"), PF("scale", 1.0 / std::sqrt(128.0)),
+                                 PI("max_ctx", 0), PI("n_head", nh), PI("max_seqs", S),
+                                 PS("pv", "fp8"), PI("keystone", 1) };
+    if (i8) {
+        kq = make_kq8(ko, R, nh);
+        RadTensor tk8 = T(kq.dcode, RAD_I8, { R, W });
+        tk8.stride[0] = kq.ld;
+        ts[9] = tk8;
+        ts[10] = T(kq.dscale, RAD_F32, { R, nh });
+        ps.push_back(PS("qk", "i8"));
+    }
+    const std::string nm = fmt("%s %s (qk %s)", name, tag, i8 ? "i8" : "bf16");
+    const int rc = run(r, ts, ps);
+    if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); return; }
+    const std::vector<float> out = down_bf16(dout, (size_t)(R * W));
+    std::vector<float> got, want, row((size_t)kHd);
+    for (int64_t x = 0; x < R; x += stride) {
+        int64_t sq = 0;
+        while (sq + 1 < S && cu[(size_t)sq + 1] <= x) ++sq;
+        const int64_t s0 = cu[(size_t)sq], slen = cu[(size_t)sq + 1] - s0;
+        for (int64_t h = 0; h < nh; ++h) {
+            attn_ref_ks(qo, ko, vo, s0, slen, x, h, 1.0 / std::sqrt(128.0),
+                        spans[(size_t)(5 * sq + 0)], spans[(size_t)(5 * sq + 1)],
+                        spans[(size_t)(5 * sq + 2)], spans[(size_t)(5 * sq + 3)],
+                        spans[(size_t)(5 * sq + 4)], bals[(size_t)sq], row.data(),
+                        i8 ? &kq : nullptr, &vq);
+            for (int64_t e = 0; e < kHd; ++e) {
+                want.push_back(row[(size_t)e]);
+                got.push_back(out[(size_t)(x * W + h * kHd + e)]);
+            }
+        }
+    }
+    check(nm + fmt(": %zu values", got.size()), got, want, kPv8Tol);
+}
+
+void keystone_cases(const Plugin& pl) {
+    /* Context slice across b = 0.0, 0.5, 1.0, 10.0, 20.0 with unaligned spans (ppf=800 style). */
+    for (const float b : { 0.0f, 0.5f, 1.0f, 10.0f, 20.0f }) {
+        const std::string tag = fmt("context_slice b=%.1f", b);
+        keystone_case(pl, { 0, 2400 }, { 300, 1100, 1300, 2100, 0 }, { b }, 2, 19, true, b == 10.0f,
+                      tag.c_str());
+    }
+    /* Whole pie (including empty ci) and bf16 Q.K + S=2 multi-sequence batch. */
+    keystone_case(pl, { 0, 1000, 2333 }, { 0, 200, 400, 700, 0,   50, 250, 0, 0, 1 },
+                  { 10.0f, 0.0f }, 2, 13, true, false, "S=2 mixed slice+empty-ci-whole");
+    keystone_case(pl, { 0, 1200 }, { 100, 300, 400, 900, 1 }, { 10.0f }, 2, 17, false, false,
+                  "bf16-qk whole_pie b=10");
+    /* Refusals: mismatched ks_spans/ks_balance, causal=1. */
+    const RadKernelInfo* r = find(pl, "attn_prefix_self_h128_bf16_ks");
+    if (r) {
+        const int64_t R = 64, W = kHd;
+        std::vector<float> qkv = randv((size_t)(R * 3 * W), 1.0f);
+        void* d = up_bf16(qkv);
+        const ColQ8 vq = make_vq8(Opd{ &qkv, 2 * W, 3 * W }, R, W);
+        RadTensor tq = T(d, RAD_BF16, { R, W }), tk = T((uint16_t*)d + W, RAD_BF16, { R, W });
+        tq.stride[0] = tk.stride[0] = 3 * W;
+        RadTensor tv8 = T(vq.dcode, RAD_F8E4M3, { R, W });
+        tv8.stride[0] = vq.ld;
+        RadTensor none = T(nullptr, RAD_BF16, { 1 });
+        absent(none);
+        const RadTensor cu = TI32({ 2 }, { 0, (int32_t)R });
+        const RadTensor to = T(dalloc((size_t)(R * W) * 2), RAD_BF16, { R, W });
+        const RadTensor tvs = T(vq.dscale, RAD_F32, { W });
+        const RadTensor tsp = TI32({ 1, 5 }, { 0, 16, 16, 32, 0 });
+        const RadTensor tba = TF32({ 1 }, 10.0f);
+        std::vector<RadParam> ps = { PI("q_len", R), PI("head_dim", kHd), PI("gqa", 1),
+            PI("block_size", 16), PI("causal", 0), PS("q_dtype", "bf16"), PS("kv_dtype", "bf16"),
+            PF("scale", 1.0 / std::sqrt(128.0)), PI("max_ctx", 0), PI("n_head", 1),
+            PI("max_seqs", 1), PS("pv", "fp8"), PI("keystone", 1) };
+        int rc = run(r, { tq, tk, tv8, none, none, none, cu, none, none, none, none, to, tvs, tsp, none }, ps);
+        ok("attn_prefix_self_h128_bf16_ks refuses ks_spans without ks_balance", rc == RAD_E_INVAL,
+           "rc " + std::to_string(rc));
+        ps[4] = PI("causal", 1);
+        rc = run(r, { tq, tk, tv8, none, none, none, cu, none, none, none, none, to, tvs, tsp, tba }, ps);
+        ok("attn_prefix_self_h128_bf16_ks refuses causal=1", rc == RAD_E_UNSUPPORTED,
+           "rc " + std::to_string(rc));
+    }
+    /* T = 50,600 runtime overhead check (KS=true vs KS=false, 56 heads, i8+fp8). */
+    const RadKernelInfo* rb = find(pl, "attn_prefix_self_h128_bf16");
+    if (r && rb) {
+        const int64_t R = 50600, nh = 56, W = nh * kHd;
+        void* dq = dalloc((size_t)(R * W) * 2);
+        void* dk8 = dalloc((size_t)(R * W));
+        void* dks = dalloc((size_t)(R * nh) * 4);
+        void* dv8 = dalloc((size_t)(R * W));
+        void* dvs = dalloc((size_t)W * 4);
+        void* dout = dalloc((size_t)(R * W) * 2);
+        st_memset(dq, 0x3c, (size_t)(R * W) * 2);
+        st_memset(dk8, 0x10, (size_t)(R * W));
+        st_memset(dks, 0x3f, (size_t)(R * nh) * 4);
+        st_memset(dv8, 0x38, (size_t)(R * W));
+        st_memset(dvs, 0x3f, (size_t)W * 4);
+        RadTensor none = T(nullptr, RAD_BF16, { 1 });
+        absent(none);
+        RadTensor tq = T(dq, RAD_BF16, { R, W }), tv8 = T(dv8, RAD_F8E4M3, { R, W });
+        RadTensor tk8 = T(dk8, RAD_I8, { R, W }), tks = T(dks, RAD_F32, { R, nh });
+        RadTensor tvs = T(dvs, RAD_F32, { W }), to = T(dout, RAD_BF16, { R, W });
+        RadTensor cu = TI32({ 2 }, { 0, (int32_t)R });
+        RadTensor tsp = TI32({ 1, 5 }, { 4600, 5400, 7000, 10200, 0 });
+        RadTensor tba = TF32({ 1 }, 10.0f);
+        std::vector<RadParam> pb = { PI("q_len", R), PI("head_dim", kHd), PI("gqa", 1),
+            PI("block_size", 16), PI("causal", 0), PS("q_dtype", "bf16"), PS("kv_dtype", "bf16"),
+            PF("scale", 1.0 / std::sqrt(128.0)), PI("max_ctx", 0), PI("n_head", nh),
+            PI("max_seqs", 1), PS("qk", "i8"), PS("pv", "fp8") };
+        std::vector<RadParam> pk = pb;
+        pk.push_back(PI("keystone", 1));
+        std::vector<RadTensor> tb = { tq, tq, tv8, none, none, none, cu, none, none, tk8, tks, to, tvs };
+        std::vector<RadTensor> tkv = tb;
+        tkv.push_back(tsp);
+        tkv.push_back(tba);
+        auto bench = [&](const RadKernelInfo* kinfo, const std::vector<RadTensor>& tv,
+                         const std::vector<RadParam>& pv) -> double {
+            run(kinfo, tv, pv);
+            st_sync();
+            hipEvent_t e0, e1;
+            st_ev_create(&e0); st_ev_create(&e1);
+            st_ev_record(e0);
+            for (int it = 0; it < 3; ++it) run(kinfo, tv, pv);
+            st_ev_record(e1);
+            st_ev_sync(e1);
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, e0, e1);
+            st_ev_destroy(e0); st_ev_destroy(e1);
+            return (double)ms / 3.0;
+        };
+        const double ms_base = bench(rb, tb, pb);
+        const double ms_ks = bench(r, tkv, pk);
+        const double pct = ms_base > 0.0 ? (ms_ks - ms_base) / ms_base * 100.0 : 0.0;
+        ok("attn_prefix_self_h128_bf16_ks T=50600 timing", ms_base > 0.0 && ms_ks > 0.0,
+           fmt("base=%.2f ms ks=%.2f ms delta=%+.2f%%", ms_base, ms_ks, pct));
+    }
+}
+
 void dense_cases(const Plugin& pl) {
     for (const bool i8 : { false, true }) {
         prefix_case(pl, 96, 4096, 2, i8, 61);
@@ -44489,7 +44708,9 @@ static void device_phase(const Plugin& pl) {
         { "conv2d_nhwc_bf16", ltx::conv2d_cases }, { "im2col_nhwc_bf16", ltx::im2col_cases },
         { "int_affine", ltx::int_affine_cases }, { "vsa_select_h128_bf16", vsa::select_cases },
         { "attn_vsa_h128_bf16", vsa::attn_cases }, { "quant_cols_fp8_bf16", vsa::quant_cols_cases },
-        { "attn_prefix_self_h128_bf16", vsa::dense_cases }, { "rope_bf16", au::rope_llama3_case },
+        { "attn_prefix_self_h128_bf16", vsa::dense_cases },
+        { "attn_prefix_self_h128_bf16_ks", vsa::keystone_cases },
+        { "rope_bf16", au::rope_llama3_case },
     });
 
     /* A video generator's f32 forms, its biased GEMMs, its axial rotary and its two dense

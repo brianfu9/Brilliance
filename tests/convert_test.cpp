@@ -1492,6 +1492,28 @@ TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
     if (!diff.empty()) fprintf(stderr, "    resumed differs at %s\n", diff[0].c_str());
 }
 
+/* (local) A calibrated recipe whose calibration has no Hessian for its weights still seals and
+ * finishes, and the container records how many weights were rounded without one. */
+TEST(a_calibrated_recipe_with_no_hessian_finishes_and_records_the_count) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_nocal");
+    const std::string recipe = d / "gptq.recipe";
+    REQUIRE(tiny::write_text(recipe, "blk.*.ffn_down.weight gptq codes=i8 group=128 scale=f16 clamp=sym "
+                                     "calib=" + (d / "absent") + "\n" + tiny::kLlamaI8Recipe));
+    std::string log;
+    const int rc = convert(w.ckpt, { "-o", d / "n.rad", "--recipe", recipe }, &log);
+    if (rc != 0) fprintf(stderr, "%s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+    CHECK(log.find("no calibration for") != std::string::npos);
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "n.rad").c_str()), RAD_OK);
+    int64_t count = -1;
+    for (int64_t i = 0; i < f.meta_count(); ++i)
+        if (std::string(f.str(f.meta_at(i).key)) == "radiance.rtn-without-calib") count = f.meta_at(i).v.i;
+    CHECK(count > 0);
+}
+
 /* RAD_MAP_PAD weights resolve as trivial+padded and write cleanly through RadFileWriter via
  * ckpt_plane_rows (un-ruled as-is) and ckpt_rows_f32 (cast dtype=bf16), preserving source values
  * and zeroing the padded tail. */

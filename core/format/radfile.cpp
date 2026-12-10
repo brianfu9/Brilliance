@@ -1095,6 +1095,13 @@ void RadWriter::meta_i(std::string_view k, int64_t v) {
     if (sealed_) late_ = true;
     RadFileKV kv{}; kv.key = intern(k); kv.type = RAD_P_INT; kv.v.i = v; meta_.push_back(kv);
 }
+bool RadWriter::meta_set_i(std::string_view k, int64_t v) {
+    const auto it = strmap_.find(std::string(k));
+    if (it == strmap_.end()) return false;
+    for (RadFileKV& kv : meta_)
+        if (kv.key == it->second && kv.type == RAD_P_INT) { kv.v.i = v; return true; }
+    return false;
+}
 void RadWriter::meta_f(std::string_view k, double v) {
     if (sealed_) late_ = true;
     RadFileKV kv{}; kv.key = intern(k); kv.type = RAD_KV_F64; kv.v.f = v; meta_.push_back(kv);

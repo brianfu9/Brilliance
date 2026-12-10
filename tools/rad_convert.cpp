@@ -1837,6 +1837,12 @@ int main(int argc, char** argv) {
             w.add_profile(pr.layer, pr.expert, pr.share);
         }
 
+    /* (local) The count of uncalibrated weights is known only after the last weight, when the
+     * sealed tables cannot grow. A recipe that names a calibration reserves its entry here. */
+    constexpr const char* kRtnMeta = "radiance.rtn-without-calib";
+    const bool rtn_reserved = !in_place && recipe.text().find("calib=") != std::string::npos;
+    if (rtn_reserved) w.meta_i(kRtnMeta, 0);
+
     /* All tables are complete, so seal: the blob is then written in its final place rather than
      * spilled and copied at the end (RadWriter::seal). An extended container already writes in
      * place. */
@@ -2141,7 +2147,11 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < (size_t)got && rtn_names.size() < sizeof nm / sizeof nm[0]; ++i)
             rtn_names.emplace_back(nm[i]);
     }
-    if (rtn_missing) w.meta_i("radiance.rtn-without-calib", rtn_missing);
+    if (rtn_reserved) w.meta_set_i(kRtnMeta, rtn_missing);
+    else if (rtn_missing && in_place) w.meta_i(kRtnMeta, rtn_missing);
+    else if (rtn_missing)
+        RAD_WARN("calibration: the container has no %s entry for %lld weight(s)", kRtnMeta,
+                 (long long)rtn_missing);
 
     const auto tf = std::chrono::steady_clock::now();
     if (skeleton) w.allow_unwritten_planes();

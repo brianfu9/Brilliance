@@ -234,6 +234,9 @@ public:
     void meta_i(std::string_view k, int64_t v);
     void meta_f(std::string_view k, double v);
     void meta_s(std::string_view k, std::string_view v);
+    /* (local) Sets an integer entry meta_i() added before seal(). It changes no table's size, so it
+     * is allowed after seal(). False if there is no such entry; nothing changes then. */
+    bool meta_set_i(std::string_view k, int64_t v);
 
     struct Weight {
         std::string name;                /* the logical weight's name */

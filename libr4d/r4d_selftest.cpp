@@ -17314,7 +17314,7 @@ void keystone_cases(const Plugin& pl) {
         auto bench = [&](const RadKernelInfo* kinfo, const std::vector<RadTensor>& tv,
                          const std::vector<RadParam>& pv) -> double {
             run(kinfo, tv, pv);
-            st_sync();
+            (void)hipDeviceSynchronize();
             hipEvent_t e0, e1;
             st_ev_create(&e0); st_ev_create(&e1);
             st_ev_record(e0);

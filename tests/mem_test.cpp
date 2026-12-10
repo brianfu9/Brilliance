@@ -11319,6 +11319,85 @@ TEST(kvsnap_payload_checksum_mismatch_goes_cold) {
     std::filesystem::remove(path, ec);
 }
 
+/* (local) Entries of 2048 bytes on 4096-byte strides: no two of them touch in the file and in memory
+ * both, so each was a read of its own until the load grouped them. 2100 fill more than two 4 MiB
+ * groups, with more than 4 MiB of payload, so several workers read them. */
+namespace {
+constexpr int kManyChains = 42, kManyBlocks = 50, kMany = kManyChains * kManyBlocks;
+
+bool many_entries(SnapRig& r, const std::string& path, KvSnapResult* saved) {
+    r.f.cfg.vram_kv_mib = 16;   /* room for every block at once, and a sequence a chain */
+    r.f.cfg.max_seqs = kManyChains + 1;
+    if (r.build(kMany + 4) != RAD_OK) return false;
+    for (int c = 0; c < kManyChains; ++c)
+        r.add_chain(1 + (uint64_t)c, 9000 + c * 1000, kManyBlocks, (uint8_t)(c * 13));
+    return kvsnap_save(path, r.meta(), r.f.pc, r.t, r.f.ck.mem_arena(), saved) == RAD_OK;
+}
+}  /* namespace */
+
+TEST(kvsnap_load_groups_padded_entries) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("group");
+    SnapRig r1;
+    KvSnapResult saved{};
+    REQUIRE(many_entries(r1, path, &saved));
+    REQUIRE_EQ(saved.entries, (int64_t)kMany);
+    const int64_t stride = (int64_t)round4k((uint64_t)r1.entry_bytes);
+    REQUIRE(stride != r1.entry_bytes);
+    const int64_t per_group = (4ll << 20) / stride;
+    {
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(kMany + 4), RAD_OK);
+        KvSnapResult l{};
+        REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+        CHECK_EQ(l.entries, (int64_t)kMany);
+        CHECK_EQ(l.spans, (kMany + per_group - 1) / per_group);
+        CHECK_EQ(l.disk_bytes, (int64_t)kMany * stride);
+        CHECK_EQ(r2.matching(r1.pat, r1.cpat), (int64_t)kMany);
+    }
+    /* A host tier too small for all: what is left out makes holes, and the rest is right. */
+    {
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(900), RAD_OK);
+        KvSnapResult l{};
+        REQUIRE_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena(), &l), RAD_OK);
+        CHECK_EQ(l.entries, 900ll);
+        CHECK_EQ(l.skipped_capacity, (int64_t)kMany - 900);
+        CHECK_EQ(l.disk_bytes, 900 * stride);
+        CHECK_EQ(r2.matching(r1.pat, r1.cpat), 900ll);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(kvsnap_load_checks_each_record_of_a_group) {
+    if (!host_backend_or_skip("kvsnap host arena")) return;
+    const std::string path = snap_tmp("groupsum");
+    SnapRig r1;
+    REQUIRE(many_entries(r1, path, nullptr));
+    const int64_t stride = (int64_t)round4k((uint64_t)r1.entry_bytes);
+    const uint8_t flip = 0xEE;
+    /* The padding is not part of a record: a change there is not an error. */
+    file_poke(path, 8192 + 1500 * stride + r1.entry_bytes + 8, &flip, 1);
+    {
+        SnapRig r2;
+        REQUIRE_EQ(r2.build(kMany + 4), RAD_OK);
+        CHECK_EQ(kvsnap_load(path, r2.meta(), &r2.f.pc, &r2.t, r2.f.ck.mem_arena()), RAD_OK);
+        CHECK_EQ(r2.matching(r1.pat, r1.cpat), (int64_t)kMany);
+    }
+    /* The last byte of a record in the middle of the second group. */
+    file_poke(path, 8192 + 1500 * stride + r1.entry_bytes - 1, &flip, 1);
+    SnapRig r3;
+    REQUIRE_EQ(r3.build(kMany + 4), RAD_OK);
+    KvSnapState st;
+    CHECK_EQ(kvsnap_load(path, r3.meta(), &r3.f.pc, &r3.t, r3.f.ck.mem_arena(), nullptr, &st), RAD_E_FORMAT);
+    CHECK_EQ(r3.f.pc.size(), 0ll);
+    CHECK_EQ(r3.t.arena().used_slots(), 0ll);
+    CHECK(!st.valid);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 /* Gen 1, then a delta gen 2 that rewrites one checkpoint (its gen 1 extent and gen 1's index go
  * dead), then gen 3 rewriting it again with the test hook armed: gen 3's new extents land in
  * those gen-1-only extents. Returns gen 3's save status. */

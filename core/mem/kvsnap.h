@@ -58,7 +58,10 @@ struct KvSnapResult {
     int64_t     bytes_in_gaps = 0;     /* save: new extents placed below the old file_bytes */
     int64_t     file_bytes = 0;        /* v2: end of the highest extent of the generation */
     int64_t     live_bytes = 0;        /* v2: sum of the generation's extents */
-    int64_t     spans = 0;             /* load: read spans after merging */
+    int64_t     spans = 0;             /* load: payload reads after merging */
+    int64_t     disk_bytes = 0;        /* load: payload bytes read, the padding between records included */
+    double      parse_s = 0.0;         /* load: the index, and choosing what to restore */
+    double      read_s = 0.0;          /* load: the payload reads, with their copies and checksums */
     uint64_t    gen = 0;
     int         version = 0;
     std::string full_reason;           /* save: "v1", "no-state", "gen-mismatch", "compaction", ... */

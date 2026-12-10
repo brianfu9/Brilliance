@@ -1675,9 +1675,26 @@ int kvsnap_load(const std::string& path,
     };
     constexpr int64_t kReadChunk = 16ll << 20;
     std::vector<ReadSpan> spans;
-    spans.reserve(sel_entries.size() / 16 + sel_ckpts.size() * 10 + 16);
+    spans.reserve(sel_ckpts.size() * 10 + 16);
     std::vector<VerifyRec> vrecs, post_vrecs;
-    if (ps.has_sums) vrecs.reserve(sel_entries.size() + sel_ckpts.size());
+
+    /* (local) An entry is padded to its stride in the file and not in its slot, so two entries never
+     * touch in both and no span above could hold two: every entry was a read of its own. A group
+     * reads whole strides of neighbouring entries into a worker's scratch buffer, and each record is
+     * copied to its slot from there. 4 MiB: 1 to 4 MiB read at the drive's full rate with 8 readers,
+     * 16 MiB did not. Entries with no padding, and those larger than a group, keep the spans. */
+    constexpr int64_t kGroupBytes = 4ll << 20;
+    struct ReadGroup {
+        int64_t off = 0;
+        int64_t len = 0;
+        size_t  r_begin = 0, r_end = 0;    /* its records, in `grecs` */
+    };
+    std::vector<ReadGroup> groups;
+    std::vector<VerifyRec> grecs;
+    const int64_t entry_stride = (int64_t)align_up_u64((uint64_t)entry_bytes, kAlign);
+    const bool grouped = entry_stride != entry_bytes && entry_stride <= kGroupBytes;
+    if (grouped) grecs.reserve(sel_entries.size());
+    if (ps.has_sums) vrecs.reserve((grouped ? 0 : sel_entries.size()) + sel_ckpts.size());
 
     /* Returns the index of the first span the range landed in. */
     auto push_span = [&](uint8_t* dst, int64_t off, int64_t len) -> size_t {
@@ -1717,6 +1734,21 @@ int kvsnap_load(const std::string& path,
         }
     };
 
+    /* Records come in file order. parse_v3 checked that every stride is aligned and in the file. A
+     * record that does not start where the group ends (a hole, or an overlap) starts a new group. */
+    auto group_record = [&](uint8_t* dst, int64_t off, uint64_t sum) {
+        if (groups.empty() || groups.back().off + groups.back().len != off ||
+            groups.back().len + entry_stride > kGroupBytes) {
+            ReadGroup g;
+            g.off = off;
+            g.r_begin = g.r_end = grecs.size();
+            groups.push_back(g);
+        }
+        grecs.push_back(VerifyRec{ dst, entry_bytes, sum, (uint64_t)off });
+        groups.back().len += entry_stride;
+        groups.back().r_end = grecs.size();
+    };
+
     std::vector<size_t> e_order(sel_entries.size());
     for (size_t k = 0; k < e_order.size(); ++k) e_order[k] = k;
     std::stable_sort(e_order.begin(), e_order.end(), [&](size_t a, size_t b) {
@@ -1742,7 +1774,8 @@ int kvsnap_load(const std::string& path,
         auto* dst = static_cast<uint8_t*>(arena.at(slot));
         if (!dst) { rollback_slots(); return RAD_E_IO; }
         const LoadEntry& e = all_entries[sel_entries[k]];
-        push_record(dst, e.file_off, entry_bytes, e.sum);
+        if (grouped) group_record(dst, (int64_t)e.file_off, e.sum);
+        else push_record(dst, e.file_off, entry_bytes, e.sum);
         payload_bytes += entry_bytes;
     }
 
@@ -1764,10 +1797,24 @@ int kvsnap_load(const std::string& path,
 
     /* (local) v3 reads more, smaller spans after many delta saves. */
     const size_t kMaxReaders = 8;
-    const size_t n_workers = (payload_bytes >= (4ll << 20) && spans.size() > 1)
-                                 ? std::min(kMaxReaders, spans.size())
+    const size_t n_reads = groups.size() + spans.size();
+    const size_t n_workers = (payload_bytes >= (4ll << 20) && n_reads > 1)
+                                 ? std::min(kMaxReaders, n_reads)
                                  : 1;
-    std::atomic<size_t>   next_span{0};
+    /* (local) Every scratch buffer before any thread starts, so a failure has nothing to join. */
+    std::vector<AlignedBuf> scratch(n_workers);
+    if (!groups.empty()) {
+        int64_t widest = 0;
+        for (const ReadGroup& g : groups) widest = std::max(widest, g.len);
+        for (AlignedBuf& b : scratch)
+            if (!b.alloc((size_t)widest)) {
+                rollback_slots();
+                RAD_WARN("kv snap: %s: no memory for the read buffers; starting cold", path.c_str());
+                return RAD_E_NOMEM;
+            }
+    }
+    const uint64_t t_read = rad_mono_ns();
+    std::atomic<size_t>   next_read{0};
     std::atomic<size_t>   next_post{0};
     std::atomic<bool>     io_failed{false};
     std::atomic<bool>     sum_failed{false};
@@ -1779,13 +1826,27 @@ int kvsnap_load(const std::string& path,
         sum_failed.store(true, std::memory_order_relaxed);
         return false;
     };
-    auto run_worker = [&](DirectFile& reader) {
+    auto run_worker = [&](DirectFile& reader, uint8_t* buf) {
         for (;;) {
             if (io_failed.load(std::memory_order_relaxed) ||
                 sum_failed.load(std::memory_order_relaxed)) return;
-            const size_t i = next_span.fetch_add(1, std::memory_order_relaxed);
-            if (i >= spans.size()) return;
-            const ReadSpan& sp = spans[i];
+            const size_t i = next_read.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_reads) return;
+            if (i < groups.size()) {
+                const ReadGroup& g = groups[i];
+                if (reader.read_at(buf, g.off, g.len) != RAD_OK) {
+                    io_failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                for (size_t r = g.r_begin; r < g.r_end; ++r) {
+                    const VerifyRec& vr = grecs[r];
+                    std::memcpy(const_cast<uint8_t*>(vr.dst), buf + ((int64_t)vr.off - g.off),
+                                (size_t)vr.len);
+                    if (ps.has_sums && !check(vr)) return;   /* what landed in the slot */
+                }
+                continue;
+            }
+            const ReadSpan& sp = spans[i - groups.size()];
             if (reader.read_at(sp.dst, sp.off, sp.len) != RAD_OK) {
                 io_failed.store(true, std::memory_order_relaxed);
                 return;
@@ -1804,22 +1865,22 @@ int kvsnap_load(const std::string& path,
     };
 
     if (n_workers <= 1) {
-        run_worker(df);
+        run_worker(df, scratch[0].ptr);
         if (!io_failed.load() && !sum_failed.load()) run_post();
     } else {
         std::vector<std::thread> workers;
         workers.reserve(n_workers - 1);
         for (size_t t = 1; t < n_workers; ++t) {
-            workers.emplace_back([&] {
+            workers.emplace_back([&, t] {
                 DirectFile wdf;
                 if (wdf.open(path.c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) != RAD_OK) {
                     io_failed.store(true, std::memory_order_relaxed);
                     return;
                 }
-                run_worker(wdf);
+                run_worker(wdf, scratch[t].ptr);
             });
         }
-        run_worker(df);
+        run_worker(df, scratch[0].ptr);
         for (auto& th : workers) th.join();
         if (!io_failed.load() && !sum_failed.load() && !post_vrecs.empty()) {
             std::vector<std::thread> checkers;
@@ -1841,6 +1902,8 @@ int kvsnap_load(const std::string& path,
                  "starting cold", path.c_str(), (unsigned long long)bad_off.load());
         return RAD_E_FORMAT;
     }
+    const uint64_t t_read_end = rad_mono_ns();
+    scratch.clear();
     const int64_t bytes_read = (int64_t)ps.meta_bytes + payload_bytes;
 
     /* All I/O succeeded — commit into IdleTiers and PrefixCache (no partial state on I/O error). */
@@ -1935,7 +1998,11 @@ int kvsnap_load(const std::string& path,
         out->bytes            = bytes_read;
         out->skipped_expired  = skipped_exp;
         out->skipped_capacity = skipped_cap;
-        out->spans            = (int64_t)spans.size();
+        out->spans            = (int64_t)n_reads;
+        for (const ReadGroup& g : groups) out->disk_bytes += g.len;
+        for (const ReadSpan& sp : spans) out->disk_bytes += sp.len;
+        out->parse_s          = (double)(t_read - t0) * 1e-9;
+        out->read_s           = (double)(t_read_end - t_read) * 1e-9;
         out->version          = ps.version;
         out->gen              = ps.version == (int)kVersion3 ? ps.sb.gen : 0;
         out->written_total    = ps.version == (int)kVersion3 ? (int64_t)ps.written_total : 0;

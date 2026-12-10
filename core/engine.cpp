@@ -3715,10 +3715,12 @@ void Engine::kvsnap_load_file() {
         RAD_INFO("kv snap: no existing snapshot at %s; starting cold",
                  cfg_.prefix_cache_file.c_str());
     } else if (rc == RAD_OK) {
-        /* (local) the format, generation, and the read spans after merging */
+        /* (local) the format, generation, the reads after merging, and where the time went */
         const std::string fmt_s = "v" + std::to_string(res.version) + " gen " +
                                   std::to_string((unsigned long long)res.gen) + ", " +
-                                  std::to_string((long long)res.spans) + " spans";
+                                  std::to_string((long long)res.spans) + " reads, " +
+                                  humanb(res.disk_bytes) + fmt(" from disk; parse %.2f s, read "
+                                  "%.2f s", res.parse_s, res.read_s);
         RAD_INFO("kv snap: restored %lld block(s) (%lld tokens), %lld checkpoint(s), %lld "
                  "session(s) (%s) from %s (%s) in %.2f s (skipped %lld expired, %lld capacity)",
                  (long long)res.entries, (long long)(res.entries * kvsnap_meta_.block_size),

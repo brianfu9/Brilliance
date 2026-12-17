@@ -1,0 +1,52 @@
+# gemma4-26b-a4b-rtn-i8-recorder.recipe -- the recorder container for the IQ4R-V4 GPTQ
+# calibration of Gemma 4 26B-A4B (llmfan46 ultra-uncensored-heretic). Everything rtn i8
+# (trunk, every expert projection, drafter rows kept for shape parity), no calib: ~24 GiB,
+# it fits the R9700 with room for KV and activations.
+#
+# Why not the bf16 recording run of docs/ARCHITECTURES.md "Calibrating Hy4-flash"? That run
+# keeps the experts bf16 so the Grams belong to the checkpoint's own activations. A 48 GiB
+# bf16 gemma4 container cannot be served on terra at all: the card is 31.9 GiB and gemma4
+# has no host tiering (arch/gemma4/gemma4.cpp declares none). But the gemma4 calibration
+# tap reads each dense linear's bf16 input where trunk issues it (gemma4.cpp "the calibration
+# tap"), so an all-rtn container records the same activations at every tap -- the linear's
+# input does not depend on that linear's own encoding, and the rtn-i8 trunk is within a
+# rounding of bf16 at the taps the experts read.
+#
+# The expert down row is the one the shipped gemma4-26b-a4b-iq8r-v4-i8e.recipe omits: that
+# recipe keeps the down bf16 because the expert K of 704 does not tile into 128-column scale
+# groups. This recipe runs on the pad2176 checkpoint, where the expert K is 768 (six whole
+# 128-groups), so the down projection goes i8 too and the container stays ~24 GiB.
+#
+# The run (terra; the drafter is not needed for the taps, so --draft-model is omitted):
+#
+#   rad-convert <gemma-4-26B-A4B-it-pad2176> \
+#       --recipe C:\llm\recipes\gemma4-26b-a4b-rtn-i8-recorder.recipe \
+#       -o C:\llm\models\rad\gemma4-26b-a4b-recorder-i8.rad
+#
+#   rad-yaml --model C:\llm\models\rad\gemma4-26b-a4b-recorder-i8.rad --tp 1 \
+#       --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 1 \
+#       --no-prefix-cache --num-speculative-tokens 0 \
+#       --calib-corpus C:\llm\radiance\kld\calib-corpus-v2.jsonl \
+#       --calib-dir C:\llm\calib\gemma4-26b > C:\llm\calib\calib.yaml
+#   radiance --config C:\llm\calib\calib.yaml
+#   python C:\llm\tools\calib_st2gram.py C:\llm\calib\gemma4-26b
+#
+# Then the final container (gemma4-26b-a4b-iq4r-v4-df2.recipe) is converted with
+# CALIB=C:\llm\calib\gemma4-26b and --draft-model C:\llm\models\hf\gemma-4-26B-A4B-it-DFlash.
+
+blk.*.attn_qkv.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_q.weight                  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_exps.*.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight         rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.fc.weight                     rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_q.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_k.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_v.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_output.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_gate_up.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_down.weight         rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.draft_head.weight             rtn codes=i8 group=128 scale=f16 clamp=sym

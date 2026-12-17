@@ -1,0 +1,103 @@
+# gemma4-26b-a4b-iq4r-v4-df2.recipe -- Gemma 4 26B-A4B (llmfan46 ultra-uncensored-heretic)
+# at the live qwen4-35b quant family: rotated int8 trunk, computed-trellis routed experts
+# (u4 mad for gate_up AND down), z-lab DFlash drafter at int8. Text-only: no
+# --add-vision, so the vision tower stays out of the container.
+#
+# Input: the PADDED bf16 checkpoint. The dense arm's ffn is 2112 wide (16.5 x 128) and each
+# expert's 704 does not tile into whole 128-column scale groups, so pad first (arch/gemma4/
+# gemma4.cpp, IQR TRUNK):
+#
+#   python3 tools/pad_tp.py <hf_dir> <hf_dir>-pad2176 --ff 2176 --moe-ffn 768
+#   python3 tools/pad_verify.py <hf_dir> <hf_dir>-pad2176
+#
+# Calibration: the recipe's gptq lines read calib=$CALIB, a dir of RADGRAM2 Grams recorded by
+# a calibration run (rad-yaml --calib-corpus/--calib-dir, then radiance --config calib.yaml,
+# then tools/calib_st2gram.py; docs/ARCHITECTURES.md "Calibrating Hy4-flash" is the flow, the
+# taps are generic). terra cannot serve the 48 GiB bf16 container (31.9 GiB card, gemma4 has
+# no host tiering), so the recording runs off the all-rtn recorder container instead
+# (gemma4-26b-a4b-rtn-i8-recorder.recipe, 29,669,916,672 bytes, converted 2026-12-09): the
+# gemma4 calibration tap reads each dense linear's bf16 input (gemma4.cpp), so the Grams are
+# the checkpoint's own activations at every tap even though the container is quantised.
+#
+# Tap coverage (gemma4.cpp:1825-1846): the trunk taps and the pooled ffn_down_exps tap fire
+# unconditionally. ffn_gate_up_exps taps only while the layer's gate/up is unquantised, and
+# both the recorder and the final container quantise it. No servable terra container can
+# record the gate_up Gram (bf16 gate_up alone is 33.2 GB > the 31.9 GiB card). The gate_up
+# expert line therefore runs its trellis without a Hessian: expect "no calibration for"
+# warnings at the plan gate, with the codes falling back under the same tcq form.
+#
+# The 2026-12-09 record (358,165 tokens, 126 s) wrote 155 RADGRAM2 files: gemma4 writes
+# .bin directly, so calib_st2gram.py is a no-op for this arch. attn_output and ffn_down
+# land as <stem>.part.bin — calib_sum assembles parts into the full K x K block diagonal
+# (lq_hess.cpp:298). ffn_down_exps is one pooled file a layer (768^2, the padded MoE FF);
+# trunk Hessians are 2816^2 (attn, ffn_gate_up) and 2176^2 (ffn_down, the padded FF).
+#
+#   python C:\llm\tools\pad_tp.py <hf_dir> <hf_dir>-pad2176 --ff 2176 --moe-ffn 768
+#   rad-convert <hf_dir>-pad2176 \
+#       --recipe C:\llm\recipes\gemma4-26b-a4b-rtn-i8-recorder.recipe \
+#       -o C:\llm\models\rad\gemma4-26b-a4b-recorder-i8.rad
+#   rad-yaml --model ...recorder-i8.rad --tp 1 --max-model-len 16384 \
+#       --max-num-batched-tokens 16384 --max-num-seqs 1 --no-prefix-cache \
+#       --calib-corpus corpus.jsonl --calib-dir C:\llm\calib\gemma4-26b \
+#       > C:\llm\calib\calib.yaml
+#   (16384 not 8192: the corpus chunks are code docs and gemma4's KV is cheap — 24 of 30
+#   layers slide at 1024. The recorder carries no drafter, so spec tokens are moot.)
+#   radiance --config C:\llm\calib\calib.yaml
+#   python C:\llm\tools\calib_st2gram.py C:\llm\calib\gemma4-26b
+#
+#   set CALIB=C:\llm\calib\gemma4-26b
+#   rad-convert <hf_dir>-pad2176 \
+#       --draft-model C:\llm\models\hf\gemma-4-26B-A4B-it-DFlash \
+#       --recipe C:\llm\recipes\gemma4-26b-a4b-iq4r-v4-df2.recipe --kv-cache-dtype i8 \
+#       --plan-only -o C:\llm\models\rad\gemma4-plan.rad
+#                                        # first: every pattern must match; the gate_up_exps
+#                                        # "no calibration" warnings are expected (tap coverage)
+#   rad-convert <hf_dir>-pad2176 \
+#       --draft-model C:\llm\models\hf\gemma-4-26B-A4B-it-DFlash \
+#       --recipe C:\llm\recipes\gemma4-26b-a4b-iq4r-v4-df2.recipe --kv-cache-dtype i8 \
+#       -o C:\llm\models\gemma4-26b-a4b-heretic\gemma4-26b-a4b-heretic-iq4r-v4-df2.rad
+#                                        # (the fleet profile's model: path; mkdir the dir first)
+#
+# Provenance (verified 2026-12-09): the six trunk lines are byte-identical to the shipped
+# gemma4-26b-a4b-iq8r-v4-i8e.recipe; the gate_up expert line is byte-identical to
+# qwen4-35b-a3b-iqr-v4.recipe (u4 mad trellis rows=128, damp=0.01, tcq_order=1, calib=).
+# The down line is the engine's own trellis suggestion (gemma4.cpp declare error): the
+# gemma4 kernel serves bf16, block fp8, rotated int8 and the trellis only -- iqr-v4's w4nl
+# down is qwen4exp-only and the plan gate refused it (gemma4.cpp:544/820). Fallbacks if a
+# trellis probe fails: `rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym
+# rule=search` (the shipped iq8r form) or `rtn codes=fp8_e4m3 block=128x128 scale=bf16`
+# (+3.8 GiB). The live qwen4-35b-a3b-iq4r-v4-df2 container is a different uncalibrated
+# family (rtn trunk + tcq experts rows=128/256, no calib=).
+#
+# The trunk's norms, the router, layer_scalar, the embeddings and the tied head stay bf16
+# (the plugin declares token_embd and output.weight bf16 by design).
+
+# ---- trunk attention and dense arm: rotated int8, GPTQ against the calibration Hessians ----
+blk.*.attn_qkv.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_k.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+
+# ---- routed experts: computed trellis on both. The gemma4 kernel serves bf16, block fp8,
+# rotated int8 and the u4-mad trellis only; the w4nl table is qwen4exp-only and the 2026-12-09
+# plan gate proved it (declare refused the w4nl down, gemma4.cpp:544/820). ----
+# gate_up: u4 mad trellis, 128 rows a scale, one f32 scale a row (K = hidden 2816, N = 2 x 768).
+# No Gram exists for it (tap condition), so this trellis runs uncalibrated -- expected warnings.
+blk.*.ffn_gate_up_exps.*.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+# down: the engine's own trellis suggestion (gemma4.cpp declare error). K = padded 768
+# (6 x 128), N = hidden 2816. Reads the pooled per-layer ffn_down_exps Gram (768^2;
+# calib_stem resolves an expert's weights to the pooled name).
+blk.*.ffn_down_exps.*.weight         gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+
+# ---- z-lab DFlash drafter: int8 on its block's own grid (rad_gemma4_dflash.h), as the
+# shipped gemma4-26b-a4b-df-i8.recipe serves it ----
+dflash.fc.weight                     rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_q.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_k.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_v.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_output.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_gate_up.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_down.weight         rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.draft_head.weight             rtn codes=i8 group=128 scale=f16 clamp=sym

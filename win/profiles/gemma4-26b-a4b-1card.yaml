@@ -1,0 +1,33 @@
+# Brilliance profile: Gemma 4 26B-A4B heretic (llmfan46 ultra-uncensored-heretic) on one
+# Radeon AI PRO R9700. IQ4R-V4 weights -- rotated int8 trunk (GPTQ), computed-trellis routed
+# experts (u4 mad gate_up, w4nl table down), z-lab DFlash drafter merged -- at i8 KV cache.
+# ~17 GiB of weights leave ~13 GiB of the card for the cache. 24 of 30 layers use a 1024-token
+# sliding window, so long sessions cost little KV; the text bound is 262144 (config.json
+# text_config; vision is 131072 and text-only serving ignores it). The fleet and this
+# profile both run the context whole.
+#
+#   .\serve.ps1 gemma4-26b-a4b-1card -Bus 6
+#   bin\radiance.exe --config profiles\gemma4-26b-a4b-1card.yaml
+#
+# The model file: C:\llm\models\gemma4-26b-a4b-heretic\gemma4-26b-a4b-heretic-iq4r-v4-df2.rad,
+# converted on terra 2026-12-09 from llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic
+# (padded to 2176/768) with data/recipes/gemma4-26b-a4b-iq4r-v4-df2.recipe and the z-lab
+# DFlash drafter. Archive copy: poof llm/models/rad/gemma4-26b-a4b-heretic-iq4r-v4-df2/.
+#
+# Thinking: the checkpoint's chat template already defaults enable_thinking to false; a request
+# turns it on with "chat_template_kwargs": {"enable_thinking": true}.
+#
+# The card: name ONE card with serve.ps1's -Bus (its PCI bus) or -Device (its HIP index). With
+# exactly one card visible, HIP virtual memory is on and the KV cache is elastic.
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  gemma4-26b-a4b:
+    model: C:/llm/models/gemma4-26b-a4b-heretic/gemma4-26b-a4b-heretic-iq4r-v4-df2.rad
+    tp: 1
+    max-num-seqs: 2
+    max-model-len: 262144
+    kv-cache-dtype: i8
+    num-speculative-tokens: auto
+    chat-template-kwargs: {"enable_thinking": false}
